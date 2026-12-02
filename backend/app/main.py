@@ -24,7 +24,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from .auth import create_token, ensure_admin, get_current_admin, hash_password, verify_password
+from .auth import (admin_label, create_token, ensure_admin, get_current_admin,
+                   hash_password, require_admin, verify_password)
 from .cpf import clean_cpf, format_cpf, is_valid_cpf
 from .database import Base, SessionLocal, engine, get_db
 from .evolution import configured as evo_configured, os_created_message, os_ready_message, send_text
@@ -33,8 +34,8 @@ from .imei import ImeiError, MANUAL_FILL_MESSAGE, TacNotFound, decode_imei, look
 from .models import (AdminUser, BudgetRequest, CashEntry, Category, Customer, Notification,
                      Order, OS_LABELS, OSPartItem, OSServiceItem, OS_TIMELINE, OSHistory,
                      PrinterSettings, Product, ProductStatus, Sale, Service, ServiceOrder,
-                     TacDevice)
-from .seed import LEGACY_MAP, seed as seed_products, seed_services, slugify
+                     StoreSettings, TacDevice)
+from .seed import DEFAULT_STORE, LEGACY_MAP, seed as seed_products, seed_services, slugify
 
 log = logging.getLogger("oliveira")
 logging.basicConfig(level=logging.INFO)
@@ -50,7 +51,7 @@ PRODUCT_PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
 MAX_PHOTO_BYTES = 5 * 1024 * 1024
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
-app = FastAPI(title="Oliveira Games API", version="4.0.0")
+app = FastAPI(title="Oliveira Games API", version="5.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.mount("/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
 
@@ -62,14 +63,36 @@ def startup():
     db = SessionLocal()
     try:
         _migrate_v4(db)
+        _migrate_v5(db)
         ensure_admin(db)
-        if db.query(Product).count() == 0:
-            seed_products(db)
-        else:
-            # v2: re-run seed so existing products get the new taxonomy
-            seed_products(db)
+        # Instalação limpa (v5): seed() só cria taxonomia, serviços fixos,
+        # base TAC e dados da loja. Produtos só com SEED_DEMO=true.
+        seed_products(db)
     finally:
         db.close()
+
+
+def _migrate_v5(db: Session):
+    """Migração leve para bancos SQLite já existentes (v4 -> v5).
+
+    AdminUser ganha username (login por usuário), is_admin e active.
+    Usuários antigos (só e-mail) ganham o username do e-mail, sem tocar
+    na senha — a migração de fato acontece em ensure_admin; aqui só
+    garantimos que as colunas existam.
+    """
+    from sqlalchemy import text
+    cols = {row[1] for row in db.execute(text("PRAGMA table_info(admin_users)")).fetchall()}
+    new_cols = {
+        "username": "VARCHAR(80)",
+        "is_admin": "BOOLEAN DEFAULT 1",
+        "active": "BOOLEAN DEFAULT 1",
+    }
+    for name, ddl in new_cols.items():
+        if name not in cols:
+            db.execute(text(f"ALTER TABLE admin_users ADD COLUMN {name} {ddl}"))
+            log.info("migração v5: coluna admin_users.%s criada", name)
+    # e-mail deixa de ser obrigatório (o login é por usuário)
+    db.commit()
 
 
 def _migrate_v4(db: Session):
@@ -244,13 +267,38 @@ def get_printer_settings(db: Session) -> PrinterSettings:
     return ps
 
 
-# Dados da loja para a impressão da OS (mesmos do frontend — api.ts STORE).
-STORE_NAME = "Oliveira Games e Telefonia"
-STORE_ADDRESS = "Travessa Guilherme Krieger Júnior, nº 20, sala 2 – Centro I, Brusque/SC"
-STORE_CEP = "CEP 88350-010"
-STORE_WHATSAPP = "(47) 99179-4545"
-STORE_EMAIL = "oliveirabqx1717@gmail.com"
-STORE_HOURS = "Seg–sex 08–18h · Sáb 08–15h · Dom e feriados fechado"
+def get_store_settings(db: Session) -> StoreSettings:
+    """Linha única de configurações da loja (v5, id=1). Cria com os dados
+    reais da loja quando ainda não existe; nunca sobrescreve o que o
+    admin já editou."""
+    s = db.query(StoreSettings).filter(StoreSettings.id == 1).first()
+    if not s:
+        s = StoreSettings(id=1, **DEFAULT_STORE)
+        db.add(s)
+        db.commit()
+        db.refresh(s)
+    return s
+
+
+def store_public_out(s: StoreSettings) -> dict:
+    """Dados públicos da loja — sem nada sensível (a tabela não guarda
+    segredos, mas o endpoint público expõe só o necessário)."""
+    return {"name": s.name, "whatsapp_number": s.whatsapp_number,
+            "whatsapp_display": s.whatsapp_display, "email": s.email,
+            "address": s.address, "cep": s.cep, "reference": s.reference,
+            "hours": s.hours, "instagram": s.instagram,
+            "instagram_url": s.instagram_url, "facebook_url": s.facebook_url,
+            "cnpj": s.cnpj or "", "welcome_message": s.welcome_message or "",
+            "since": s.since}
+
+
+def store_whatsapp_digits(db: Session) -> str:
+    """WhatsApp da loja (só dígitos) para links wa.me — da configuração
+    da loja, com fallback para WHATSAPP_NUMBER do .env."""
+    try:
+        return digits(get_store_settings(db).whatsapp_number) or WHATSAPP_NUMBER
+    except Exception:
+        return WHATSAPP_NUMBER
 
 
 def product_out(p: Product) -> dict:
@@ -287,8 +335,47 @@ def resolve_category(db: Session, category: str) -> str:
 
 # ---------- schemas ----------
 class LoginIn(BaseModel):
-    email: str
+    """Login por usuário (v5). `email` continua aceito para compatibilidade
+    com instalações antigas — basta um dos dois."""
+    username: str = ""
+    email: str = ""
     password: str
+
+
+class UserIn(BaseModel):
+    """Criação de usuário da loja — só um admin logado (v5)."""
+    username: str
+    name: str = ""
+    email: str = ""
+    password: str = Field(min_length=8)
+    is_admin: bool = False
+
+
+class UserUpdateIn(BaseModel):
+    """Edição de usuário — só um admin logado (v5)."""
+    name: str | None = None
+    email: str | None = None
+    password: str | None = None  # quando informado, redefine a senha (mín. 8)
+    is_admin: bool | None = None
+    active: bool | None = None
+
+
+class StoreSettingsIn(BaseModel):
+    """Dados da loja — editáveis no admin (aba Loja, v5)."""
+    name: str = "Oliveira Games e Telefonia"
+    whatsapp_number: str = "5547991794545"
+    whatsapp_display: str = "(47) 99179-4545"
+    email: str = ""
+    address: str = ""
+    cep: str = ""
+    reference: str = ""
+    hours: str = ""
+    instagram: str = ""
+    instagram_url: str = ""
+    facebook_url: str = ""
+    cnpj: str = ""
+    welcome_message: str = ""
+    since: str = ""
 
 
 class ChangePasswordIn(BaseModel):
@@ -473,7 +560,7 @@ class BudgetStatusIn(BaseModel):
 # ---------- public ----------
 @app.get("/api/health")
 def health(db: Session = Depends(get_db)):
-    return {"ok": True, "service": "oliveira-games", "version": "4.0.0",
+    return {"ok": True, "service": "oliveira-games", "version": "5.0.0",
             "evolution_configured": evo_configured(),
             "mercadopago_configured": bool(MP_ACCESS_TOKEN),
             "tac_devices": db.query(TacDevice).count(),
@@ -525,7 +612,7 @@ def reserve_whatsapp(body: ReserveIn, db: Session = Depends(get_db)):
         msg += f" — R$ {total:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
     if body.customer_name:
         msg += f". Meu nome é {body.customer_name}."
-    link = f"https://wa.me/{WHATSAPP_NUMBER}?text={urllib.parse.quote(msg)}"
+    link = f"https://wa.me/{store_whatsapp_digits(db)}?text={urllib.parse.quote(msg)}"
     return {"order_id": order.id, "whatsapp_url": link, "total": total}
 
 
@@ -587,7 +674,7 @@ def create_budget_request(body: BudgetRequestIn, db: Session = Depends(get_db)):
     db.refresh(br)
     return {"id": br.id, "status": br.status,
             "message": "Pedido de orçamento registrado. A loja retorna no seu WhatsApp.",
-            "whatsapp_url": f"https://wa.me/{WHATSAPP_NUMBER}?text=" + urllib.parse.quote(
+            "whatsapp_url": f"https://wa.me/{store_whatsapp_digits(db)}?text=" + urllib.parse.quote(
                 f"Olá! Meu nome é {br.name} e quero um orçamento: {br.brand} {br.model} — {br.problem}")}
 
 
@@ -685,10 +772,22 @@ async def intake_multipart(
 # ---------- admin: auth ----------
 @app.post("/api/admin/login")
 def login(body: LoginIn, db: Session = Depends(get_db)):
-    user = db.query(AdminUser).filter(AdminUser.email == body.email).first()
+    """Login por usuário (v5). Aceita `username` ou `email` (compatibilidade).
+    Não existe auto-cadastro: usuários só são criados por um admin logado
+    (POST /api/admin/users)."""
+    subject = (body.username or "").strip() or (body.email or "").strip()
+    if not subject:
+        raise HTTPException(401, "Informe o usuário e a senha")
+    user = db.query(AdminUser).filter(AdminUser.username == subject).first()
+    if not user and "@" in subject:
+        user = db.query(AdminUser).filter(AdminUser.email == subject).first()
     if not user or not verify_password(body.password, user.password_hash):
-        raise HTTPException(401, "E-mail ou senha inválidos")
-    return {"token": create_token(user.email), "email": user.email, "name": user.name}
+        raise HTTPException(401, "Usuário ou senha inválidos")
+    if not user.active:
+        raise HTTPException(403, "Usuário desativado. Fale com o administrador.")
+    return {"token": create_token(user.username or user.email or "admin"),
+            "username": user.username or "", "email": user.email or "",
+            "name": user.name, "is_admin": bool(user.is_admin)}
 
 
 @app.post("/api/admin/change-password")
@@ -699,6 +798,125 @@ def change_password(body: ChangePasswordIn, admin: AdminUser = Depends(get_curre
     admin.password_hash = hash_password(body.new_password)
     db.commit()
     return {"ok": True, "message": "Senha alterada. Use a nova senha no próximo login."}
+
+
+# ---------- admin: usuários da loja (v5) ----------
+# NÃO existe auto-cadastro: nenhuma rota pública cria usuário. Só um admin
+# logado cria/edita/desativa usuários (aba Usuários no admin).
+def user_out(u: AdminUser) -> dict:
+    return {"id": u.id, "username": u.username or "", "email": u.email or "",
+            "name": u.name, "is_admin": bool(u.is_admin), "active": bool(u.active),
+            "created_at": u.created_at.isoformat() if u.created_at else None}
+
+
+@app.get("/api/admin/users")
+def admin_users_list(admin: AdminUser = Depends(require_admin),
+                     db: Session = Depends(get_db)):
+    return [user_out(u) for u in db.query(AdminUser).order_by(AdminUser.username).all()]
+
+
+@app.post("/api/admin/users", status_code=201)
+def admin_users_create(body: UserIn, admin: AdminUser = Depends(require_admin),
+                       db: Session = Depends(get_db)):
+    username = (body.username or "").strip().lower()
+    if not username or len(username) < 3 or not re.match(r"^[a-z0-9._-]+$", username):
+        raise HTTPException(400, "Usuário inválido: use 3+ caracteres (letras, números, . _ -)")
+    if db.query(AdminUser).filter(AdminUser.username == username).first():
+        raise HTTPException(400, "Já existe um usuário com esse nome")
+    if body.email and db.query(AdminUser).filter(AdminUser.email == body.email).first():
+        raise HTTPException(400, "Já existe um usuário com esse e-mail")
+    u = AdminUser(username=username, email=body.email or None,
+                  password_hash=hash_password(body.password),
+                  name=body.name or username, is_admin=body.is_admin, active=True)
+    db.add(u)
+    db.commit()
+    db.refresh(u)
+    return user_out(u)
+
+
+@app.put("/api/admin/users/{uid}")
+def admin_users_update(uid: int, body: UserUpdateIn,
+                       admin: AdminUser = Depends(require_admin),
+                       db: Session = Depends(get_db)):
+    u = db.query(AdminUser).filter(AdminUser.id == uid).first()
+    if not u:
+        raise HTTPException(404, "Usuário não encontrado")
+    is_initial_admin = (u.username == "admin")
+    if body.active is False and is_initial_admin:
+        raise HTTPException(400, "O usuário admin inicial não pode ser desativado")
+    if body.active is False and u.id == admin.id:
+        raise HTTPException(400, "Você não pode desativar o seu próprio usuário")
+    if body.active is False and u.is_admin:
+        # Não deixar a loja sem nenhum admin ativo.
+        others = db.query(AdminUser).filter(AdminUser.id != u.id,
+                                            AdminUser.is_admin.is_(True),
+                                            AdminUser.active.is_(True)).count()
+        if others == 0:
+            raise HTTPException(400, "Não é possível desativar o último admin ativo")
+    if body.name is not None:
+        u.name = body.name
+    if body.email is not None:
+        if body.email and db.query(AdminUser).filter(AdminUser.email == body.email,
+                                                     AdminUser.id != uid).first():
+            raise HTTPException(400, "Já existe um usuário com esse e-mail")
+        u.email = body.email or None
+    if body.password:
+        if len(body.password) < 8:
+            raise HTTPException(400, "A senha precisa ter ao menos 8 caracteres")
+        u.password_hash = hash_password(body.password)
+    if body.is_admin is not None:
+        if body.is_admin is False and is_initial_admin:
+            raise HTTPException(400, "O usuário admin inicial precisa continuar admin")
+        u.is_admin = body.is_admin
+    if body.active is not None:
+        u.active = body.active
+    db.commit()
+    db.refresh(u)
+    return user_out(u)
+
+
+@app.delete("/api/admin/users/{uid}")
+def admin_users_delete(uid: int, admin: AdminUser = Depends(require_admin),
+                       db: Session = Depends(get_db)):
+    u = db.query(AdminUser).filter(AdminUser.id == uid).first()
+    if not u:
+        raise HTTPException(404, "Usuário não encontrado")
+    if u.username == "admin":
+        raise HTTPException(400, "O usuário admin inicial não pode ser excluído")
+    if u.id == admin.id:
+        raise HTTPException(400, "Você não pode excluir o seu próprio usuário")
+    db.delete(u)
+    db.commit()
+    return {"ok": True}
+
+
+# ---------- configurações da loja (v5) ----------
+@app.get("/api/store-settings")
+def public_store_settings(db: Session = Depends(get_db)):
+    """Dados públicos da loja (rodapé, contatos, WhatsApp, impressão da OS).
+    Não expõe nada sensível — a tabela só guarda dados de contato."""
+    return store_public_out(get_store_settings(db))
+
+
+@app.get("/api/admin/store-settings")
+def admin_store_settings_get(admin: AdminUser = Depends(get_current_admin),
+                             db: Session = Depends(get_db)):
+    return store_public_out(get_store_settings(db))
+
+
+@app.put("/api/admin/store-settings")
+def admin_store_settings_put(body: StoreSettingsIn,
+                             admin: AdminUser = Depends(require_admin),
+                             db: Session = Depends(get_db)):
+    s = get_store_settings(db)
+    data = body.model_dump()
+    if data.get("whatsapp_number") and not digits(data["whatsapp_number"]):
+        raise HTTPException(400, "WhatsApp inválido: informe só dígitos com DDI+DDD (ex.: 5547991794545)")
+    for k, v in data.items():
+        setattr(s, k, v)
+    db.commit()
+    db.refresh(s)
+    return store_public_out(s)
 
 
 @app.get("/api/admin/stats")
@@ -1175,7 +1393,7 @@ def admin_create_os(body: OSIn, admin: AdminUser = Depends(get_current_admin),
     # final avulso no formulário).
     if body.price_final is None:
         refresh_os_total(db, os_)
-    record_history(db, os_, "", body.status, "OS aberta", admin.email)
+    record_history(db, os_, "", body.status, "OS aberta", admin_label(admin))
     notify(db, os_, "os_aberta", os_created_message(customer.name.split()[0], protocol, SITE_URL))
     return {"protocol": protocol, "os_id": os_.id, "status": os_.status,
             "total": os_.price_final,
@@ -1287,7 +1505,7 @@ def admin_update_os(oid: int, body: OSStatusIn, admin: AdminUser = Depends(get_c
     if body.status != old_status:
         os_.status = body.status
         record_history(db, os_, old_status, body.status,
-                       body.history_note or "", admin.email)
+                       body.history_note or "", admin_label(admin))
     if body.diagnosis is not None:
         os_.diagnosis = body.diagnosis
     if body.notes is not None:
@@ -1336,8 +1554,9 @@ def admin_os_print(oid: int, admin: AdminUser = Depends(get_current_admin),
         raise HTTPException(404, "OS não encontrada")
     ps = get_printer_settings(db)
     d = os_admin_out(db, os_)
-    d["store"] = {"name": STORE_NAME, "address": STORE_ADDRESS, "cep": STORE_CEP,
-                  "whatsapp": STORE_WHATSAPP, "email": STORE_EMAIL, "hours": STORE_HOURS}
+    st = get_store_settings(db)
+    d["store"] = {"name": st.name, "address": st.address, "cep": st.cep,
+                  "whatsapp": st.whatsapp_display, "email": st.email, "hours": st.hours}
     d["printer"] = {"name": ps.name, "width_mm": ps.width_mm, "copies": ps.copies}
     d["warranty_until"] = None
     if os_.created_at and os_.warranty_days:
@@ -1353,7 +1572,7 @@ def admin_os_ready(oid: int, admin: AdminUser = Depends(get_current_admin),
         raise HTTPException(404, "OS não encontrada")
     was_pronto = os_.status == "pronto"
     if not was_pronto:
-        record_history(db, os_, os_.status, "pronto", "Aparelho pronto para retirada", admin.email)
+        record_history(db, os_, os_.status, "pronto", "Aparelho pronto para retirada", admin_label(admin))
         os_.status = "pronto"
         db.commit()
         notify(db, os_, "os_pronta",
@@ -1455,7 +1674,7 @@ def admin_create_cash(body: CashIn, admin: AdminUser = Depends(get_current_admin
     if body.amount <= 0:
         raise HTTPException(400, "Valor precisa ser maior que zero")
     e = CashEntry(kind=body.kind, origin="manual", origin_id=None, amount=round(body.amount, 2),
-                  method=body.method, description=body.description, created_by=admin.email)
+                  method=body.method, description=body.description, created_by=admin_label(admin))
     db.add(e)
     db.commit()
     db.refresh(e)
@@ -1523,13 +1742,13 @@ def _require_admin_or_agent(request: Request, db: Session) -> str:
         return "agente_muse"
     creds = request.headers.get("Authorization") or ""
     if creds.startswith("Bearer "):
-        from .auth import JWT_ALGORITHM, JWT_SECRET
+        from .auth import JWT_ALGORITHM, JWT_SECRET, _find_user
         import jwt as _jwt
         try:
             payload = _jwt.decode(creds[7:], JWT_SECRET, algorithms=[JWT_ALGORITHM])
-            user = db.query(AdminUser).filter(AdminUser.email == payload.get("sub")).first()
-            if user:
-                return user.email
+            user = _find_user(db, payload.get("sub") or "")
+            if user and user.active:
+                return user.username or user.email or "admin"
         except Exception:
             pass
     raise HTTPException(401, "Autenticação necessária (login da loja ou X-Agent-Key)")

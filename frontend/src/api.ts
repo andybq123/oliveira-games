@@ -24,9 +24,18 @@ export interface Customer {
   id: number; name: string; phone: string; whatsapp: string; email: string;
   cpf: string; address: string;
 }
+export interface StoreSettings {
+  name: string; whatsapp_number: string; whatsapp_display: string; email: string;
+  address: string; cep: string; reference: string; hours: string;
+  instagram: string; instagram_url: string; facebook_url: string;
+  cnpj: string; welcome_message: string; since: string;
+}
 export const API = '';
 export const WA_NUMBER = '5547991794545';
 export const waLink = (msg: string) => `https://wa.me/${WA_NUMBER}?text=${encodeURIComponent(msg)}`;
+/** Link de WhatsApp com o número da loja (v5: vem das configurações). */
+export const waLinkFor = (number: string, msg: string) =>
+  `https://wa.me/${(number || WA_NUMBER).replace(/\D/g, '')}?text=${encodeURIComponent(msg)}`;
 
 /** Logo oficial da loja — PNG sem fundo em frontend/public/logo.png.
  * Servida localmente em /logo.png (o build do Vite copia public/ para o dist).
@@ -35,6 +44,9 @@ export const LOGO_URL = '/logo.png';
 export const LOGO_URL_REMOTE =
   'https://static.wixstatic.com/media/75b4df_5977ab2783064424b7cf120b71edfb36~mv2.jpeg/v1/fill/w_519,h_210,al_c,q_80,usm_0.66_1.00_0.01,enc_avif,quality_auto/75b4df_5977ab2783064424b7cf120b71edfb36~mv2.jpeg';
 
+/** Dados da loja vindos do backend (v5, GET /api/store-settings). O objeto
+ * STORE abaixo é só o fallback enquanto a API não responde — o site público
+ * e a impressão da OS usam os dados editáveis no admin (aba Loja). */
 export const STORE = {
   name: 'Oliveira Games e Telefonia',
   address: 'Travessa Guilherme Krieger Júnior, nº 20, sala 2 – Centro I, Brusque/SC',
@@ -48,6 +60,31 @@ export const STORE = {
   hours: 'Seg–sex 08–18h · Sáb 08–15h · Dom e feriados fechado',
   since: 'Desde 2012',
 };
+
+let _storeCache: StoreSettings | null = null;
+let _storePromise: Promise<StoreSettings> | null = null;
+
+/** Busca as configurações da loja (com cache). Falha => usa o fallback STORE. */
+export function fetchStoreSettings(): Promise<StoreSettings> {
+  if (_storeCache) return Promise.resolve(_storeCache);
+  if (!_storePromise) {
+    _storePromise = fetch(`${API}/api/store-settings`)
+      .then(r => (r.ok ? r.json() : Promise.reject()))
+      .then((d: StoreSettings) => { _storeCache = d; return d })
+      .catch(() => {
+        const fallback: StoreSettings = {
+          name: STORE.name, whatsapp_number: WA_NUMBER, whatsapp_display: STORE.whatsapp,
+          email: STORE.email, address: STORE.address, cep: STORE.cep,
+          reference: STORE.reference, hours: STORE.hours, instagram: STORE.instagram,
+          instagram_url: STORE.instagramUrl, facebook_url: STORE.facebookUrl,
+          cnpj: '', welcome_message: '', since: STORE.since,
+        };
+        _storeCache = fallback;
+        return fallback;
+      });
+  }
+  return _storePromise;
+}
 
 export const brl = (v: number | null | undefined) =>
   v == null ? 'Consultar' : v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -126,4 +163,18 @@ export function initialTheme(): Theme {
 export function applyTheme(theme: Theme) {
   document.documentElement.setAttribute('data-theme', theme);
   localStorage.setItem('og-theme', theme);
+}
+
+/** Hook: dados da loja (v5) com fallback para STORE enquanto carrega. */
+import { useEffect, useState } from 'react';
+export function useStoreSettings(): StoreSettings {
+  const [s, setS] = useState<StoreSettings>(() => _storeCache || {
+    name: STORE.name, whatsapp_number: WA_NUMBER, whatsapp_display: STORE.whatsapp,
+    email: STORE.email, address: STORE.address, cep: STORE.cep,
+    reference: STORE.reference, hours: STORE.hours, instagram: STORE.instagram,
+    instagram_url: STORE.instagramUrl, facebook_url: STORE.facebookUrl,
+    cnpj: '', welcome_message: '', since: STORE.since,
+  });
+  useEffect(() => { let live = true; fetchStoreSettings().then(d => { if (live) setS(d) }); return () => { live = false } }, []);
+  return s;
 }

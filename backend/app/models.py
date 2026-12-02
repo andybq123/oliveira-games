@@ -208,12 +208,48 @@ class Notification(Base):
 
 
 class AdminUser(Base):
+    """Usuário do painel da loja (v5: login por usuário, não por e-mail).
+
+    username é único e obrigatório; email é opcional (contato do usuário).
+    is_admin: só admins gerenciam outros usuários e as configurações da loja.
+    active: False = acesso bloqueado (login recusado). O usuário `admin`
+    inicial não pode ser desativado nem excluído.
+    """
     __tablename__ = "admin_users"
     id = Column(Integer, primary_key=True, index=True)
-    email = Column(String(255), unique=True, index=True, nullable=False)
+    username = Column(String(80), unique=True, index=True, nullable=True)
+    email = Column(String(255), unique=True, index=True, nullable=True)
     password_hash = Column(String(255), nullable=False)  # pbkdf2: salt$hash
     name = Column(String(255), default="Admin")
+    is_admin = Column(Boolean, default=True)
+    active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=now)
+
+
+class StoreSettings(Base):
+    """Dados da loja (v5) — uma única linha (id=1), editável no admin (aba Loja).
+
+    O site público e a impressão da OS leem daqui (GET /api/store-settings),
+    em vez de valores fixos no código. whatsapp_number: só dígitos, com
+    código do país (ex.: 5547991794545) — usado nos links wa.me.
+    """
+    __tablename__ = "store_settings"
+    id = Column(Integer, primary_key=True)  # sempre 1
+    name = Column(String(255), default="Oliveira Games e Telefonia")
+    whatsapp_number = Column(String(40), default="5547991794545")
+    whatsapp_display = Column(String(40), default="(47) 99179-4545")
+    email = Column(String(255), default="oliveirabqx1717@gmail.com")
+    address = Column(String(500), default="Travessa Guilherme Krieger Júnior, nº 20, sala 2 – Centro I, Brusque/SC")
+    cep = Column(String(40), default="CEP 88350-010")
+    reference = Column(String(255), default="Próximo à Lemus Calçados")
+    hours = Column(String(500), default="Seg–sex 08–18h · Sáb 08–15h · Dom e feriados fechado")
+    instagram = Column(String(80), default="@oliveirabqx")
+    instagram_url = Column(String(500), default="https://www.instagram.com/oliveirabqx/")
+    facebook_url = Column(String(500), default="https://www.facebook.com/profile.php?id=100043805220273")
+    cnpj = Column(String(40), default="")
+    welcome_message = Column(Text, default="")
+    since = Column(String(40), default="Desde 2012")
+    updated_at = Column(DateTime, default=now, onupdate=now)
 
 
 class TacDevice(Base):

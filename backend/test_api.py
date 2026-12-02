@@ -6,6 +6,7 @@ import os
 os.environ["DATABASE_URL"] = "sqlite:///./test_oliveira.db"
 os.environ["AGENT_API_KEY"] = "test-agent-key"
 os.environ["JWT_SECRET"] = "test-secret"
+os.environ["ADMIN_USERNAME"] = "admin"
 os.environ["ADMIN_EMAIL"] = "admin@teste.local"
 os.environ["ADMIN_PASSWORD"] = "senha-teste-123"
 
@@ -40,9 +41,10 @@ def test_health():
 
 
 def test_products_list_and_filter():
+    _demo_products(_login())
     r = client.get("/api/products")
     assert r.status_code == 200
-    assert len(r.json()) >= 30
+    assert len(r.json()) == len(_DEMO_PRODUCTS)
     r = client.get("/api/products", params={"category": "celular"})
     assert all(p["category"] == "celulares" for p in r.json())  # v2: filtro legado aceito, saída usa o slug novo
     r = client.get("/api/products", params={"search": "iPhone 15"})
@@ -50,6 +52,7 @@ def test_products_list_and_filter():
 
 
 def test_product_slug():
+    _demo_products(_login())
     r = client.get("/api/products/ps5-slim-placa-gta-6")
     assert r.status_code == 200
     r = client.get("/api/products/nao-existe")
@@ -57,9 +60,33 @@ def test_product_slug():
 
 
 def _login():
-    r = client.post("/api/admin/login", json={"email": "admin@teste.local", "password": "senha-teste-123"})
+    r = client.post("/api/admin/login", json={"username": "admin", "password": "senha-teste-123"})
     assert r.status_code == 200, r.text
     return {"Authorization": f"Bearer {r.json()['token']}"}
+
+
+_DEMO_PRODUCTS = [
+    # (nome, categoria, subcategoria, preço, status)
+    ("iPhone 15 Pro 256GB", "celulares", "novos", 4199.99, "in_stock"),
+    ("iPhone 11", "celulares", "seminovos", 1099.99, "in_stock"),
+    ("iPhone 12 PRODUCT RED", "celulares", "seminovos", 1199.99, "in_stock"),
+    ("Realme C61", "celulares", "seminovos", 699.99, "in_stock"),
+    ("POCO X8 Pro", "celulares", "novos", 2999.99, "in_stock"),
+    ("Fone i12 TWS", "audio", "fones", 59.99, "in_stock"),
+    ("PS5 Slim — placa GTA 6", "games", "consoles", None, "in_stock"),
+    ("Xbox Series S", "games", "consoles", None, "out_of_stock"),
+    ("PC Gamer RX 550 4GB", "pc-gamer", "computadores", 2499.99, "in_stock"),
+]
+
+
+def _demo_products(h):
+    """Cria produtos de teste via API (v5: a instalação limpa não semeia produtos)."""
+    for name, cat, sub, price, status in _DEMO_PRODUCTS:
+        r = client.post("/api/admin/products", headers=h, json={
+            "name": name, "category": cat, "subcategory": sub,
+            "price": price, "status": status, "stock": 1})
+        assert r.status_code == 201, r.text
+    return client.get("/api/products").json()
 
 
 def test_admin_login_and_os_flow():
@@ -109,6 +136,7 @@ def test_agent_intake_json():
 
 
 def test_reserve_whatsapp():
+    _demo_products(_login())
     prods = client.get("/api/products").json()
     p = next(x for x in prods if x["price"])
     r = client.post("/api/orders/reserve-whatsapp", json={"product_id": p["id"], "qty": 1})
@@ -117,6 +145,7 @@ def test_reserve_whatsapp():
 
 
 def test_mercadopago_without_token():
+    _demo_products(_login())
     prods = client.get("/api/products").json()
     p = next(x for x in prods if x["price"])
     r = client.post("/api/orders/mercadopago", json={"product_id": p["id"], "qty": 1})
@@ -125,6 +154,7 @@ def test_mercadopago_without_token():
 
 # ---------- v2 ----------
 def test_categories_nested_and_subcategory_filter():
+    _demo_products(_login())
     r = client.get("/api/categories")
     assert r.status_code == 200
     cats = r.json()
@@ -135,7 +165,7 @@ def test_categories_nested_and_subcategory_filter():
     # filtro por subcategoria
     r = client.get("/api/products", params={"subcategory": "seminovos"})
     assert r.status_code == 200
-    assert len(r.json()) >= 5
+    assert len(r.json()) >= 3
     assert all(p["subcategory"] == "seminovos" for p in r.json())
     assert any(p["name"] == "iPhone 11" for p in r.json())
     # filtro por categoria principal
@@ -170,7 +200,7 @@ _TINY_PNG = bytes.fromhex(
 
 def test_product_photo_upload_and_delete():
     h = _login()
-    prods = client.get("/api/products").json()
+    prods = _demo_products(h)
     p = prods[0]
     r = client.post(f"/api/admin/products/{p['id']}/photo", headers={"Authorization": h["Authorization"]},
                     files={"photo": ("foto.png", _TINY_PNG, "image/png")})
@@ -188,7 +218,7 @@ def test_product_photo_upload_and_delete():
 
 def test_counter_sale_totals():
     h = _login()
-    prods = client.get("/api/products").json()
+    prods = _demo_products(h)
     p = next(x for x in prods if x["name"] == "iPhone 15 Pro 256GB")
     stock_before = p["stock"]
     r = client.post("/api/admin/sales", headers=h, json={
@@ -211,7 +241,7 @@ def test_counter_sale_totals():
 
 def test_online_order_in_sales():
     h = _login()
-    prods = client.get("/api/products").json()
+    prods = _demo_products(h)
     p = next(x for x in prods if x["price"])
     r = client.post("/api/orders/reserve-whatsapp",
                     json={"product_id": p["id"], "qty": 1, "customer_name": "Bia"})
@@ -238,9 +268,9 @@ def test_change_password():
                     json={"current_password": "senha-teste-123", "new_password": "nova-senha-456"})
     assert r.status_code == 200, r.text
     # senha antiga não entra mais; nova entra
-    r = client.post("/api/admin/login", json={"email": "admin@teste.local", "password": "senha-teste-123"})
+    r = client.post("/api/admin/login", json={"username": "admin", "password": "senha-teste-123"})
     assert r.status_code == 401
-    r = client.post("/api/admin/login", json={"email": "admin@teste.local", "password": "nova-senha-456"})
+    r = client.post("/api/admin/login", json={"username": "admin", "password": "nova-senha-456"})
     assert r.status_code == 200
 
 
@@ -494,7 +524,7 @@ def test_os_complete_with_services_parts_and_total():
     services = client.get("/api/admin/services", headers=h).json()
     bateria = next(s for s in services if s["name"] == "Troca de bateria")
     tela = next(s for s in services if s["name"] == "Troca de tela")
-    prods = client.get("/api/products").json()
+    prods = _demo_products(h)
     peca = next(p for p in prods if p["name"] == "Fone i12 TWS")
     stock_before = peca["stock"]
     os_ = _make_os(h, services=[{"service_id": bateria["id"]}, {"service_id": tela["id"]}],
@@ -561,7 +591,7 @@ def test_os_delivered_and_paid_creates_cash_entry():
 
 def test_sale_paid_creates_cash_entry_and_manual_cash():
     h = _login()
-    prods = client.get("/api/products").json()
+    prods = _demo_products(h)
     p = next(x for x in prods if x["name"] == "iPhone 15 Pro 256GB")
     r = client.post("/api/admin/sales", headers=h, json={
         "channel": "fisica", "items": [{"product_id": p["id"], "qty": 1}],
@@ -633,3 +663,161 @@ def test_os_new_statuses_in_labels():
     # status inexistente é rejeitado
     assert client.patch(f"/api/admin/os/{os_['os_id']}", headers=h,
                         json={"status": "nao_existe"}).status_code == 400
+
+
+# ---------- v5: instalação limpa, login por usuário, usuários, loja ----------
+def test_clean_install_seeds_no_products():
+    # Fixture (seed limpo da v5): sem produtos, sem clientes, sem OS.
+    assert client.get("/api/products").json() == []
+    h = _login()
+    assert client.get("/api/admin/customers", headers=h).json() == []
+    assert client.get("/api/admin/os", headers=h).json() == []
+    assert client.get("/api/admin/sales", headers=h).json() == []
+    # Mas a estrutura vem pronta: taxonomia, serviços fixos e dados da loja.
+    cats = client.get("/api/categories").json()
+    assert {c["slug"] for c in cats} == {"games", "celulares", "pc-gamer", "audio"}
+    services = client.get("/api/admin/services", headers=h).json()
+    assert len(services) >= 14
+    store = client.get("/api/store-settings").json()
+    assert store["name"] == "Oliveira Games e Telefonia"
+    assert store["whatsapp_number"] == "5547991794545"
+
+
+def test_seed_demo_flag_seeds_products(monkeypatch):
+    # SEED_DEMO=true semeia os 37 produtos do site antigo (demonstração).
+    from app.database import SessionLocal
+    from app.seed import seed
+    monkeypatch.setenv("SEED_DEMO", "true")
+    db = SessionLocal()
+    try:
+        assert seed(db) >= 30
+    finally:
+        db.close()
+    prods = client.get("/api/products").json()
+    assert len(prods) >= 30
+    assert any(p["name"] == "iPhone 15 Pro 256GB" for p in prods)
+
+
+def test_login_by_username_and_email():
+    # v5: login por usuário (sem e-mail)
+    r = client.post("/api/admin/login", json={"username": "admin", "password": "senha-teste-123"})
+    assert r.status_code == 200, r.text
+    assert r.json()["username"] == "admin" and r.json()["is_admin"] is True
+    # compatibilidade: login pelo e-mail antigo ainda funciona
+    r = client.post("/api/admin/login", json={"email": "admin@teste.local", "password": "senha-teste-123"})
+    assert r.status_code == 200, r.text
+    # senha errada e usuário inexistente são recusados
+    assert client.post("/api/admin/login", json={"username": "admin", "password": "errada"}).status_code == 401
+    assert client.post("/api/admin/login", json={"username": "ninguem", "password": "x"}).status_code == 401
+    assert client.post("/api/admin/login", json={"password": "x"}).status_code == 401
+
+
+def test_no_public_registration():
+    # Não existe auto-cadastro em lugar nenhum (v5): 404 — ou 405 em
+    # /api/admin/users/register, onde o caminho casa com PUT /users/{uid}
+    # mas POST não existe (nenhum usuário é criado em nenhum dos casos).
+    for url in ("/api/admin/register", "/api/auth/register", "/api/register",
+                "/api/signup"):
+        r = client.post(url, json={"username": "hacker", "password": "senha12345"})
+        assert r.status_code == 404, url
+    r = client.post("/api/admin/users/register", json={"username": "hacker", "password": "senha12345"})
+    assert r.status_code in (404, 405)
+    assert client.post("/api/admin/login", json={
+        "username": "hacker", "password": "senha12345"}).status_code == 401
+    # criar usuário sem token também é negado
+    r = client.post("/api/admin/users", json={"username": "x", "password": "senha12345"})
+    assert r.status_code == 401
+
+
+def test_admin_user_management():
+    h = _login()
+    # admin cria um usuário comum (técnico, sem ser admin)
+    r = client.post("/api/admin/users", headers=h, json={
+        "username": "tecnico1", "name": "Técnico Um", "password": "senha-tec-123",
+        "is_admin": False})
+    assert r.status_code == 201, r.text
+    uid = r.json()["id"]
+    assert r.json()["username"] == "tecnico1" and r.json()["is_admin"] is False
+    # usuário duplicado é rejeitado
+    assert client.post("/api/admin/users", headers=h, json={
+        "username": "tecnico1", "password": "outra-senha-123"}).status_code == 400
+    # o novo usuário entra (e não é admin)
+    r = client.post("/api/admin/login", json={"username": "tecnico1", "password": "senha-tec-123"})
+    assert r.status_code == 200 and r.json()["is_admin"] is False
+    th = {"Authorization": f"Bearer {r.json()['token']}"}
+    # usuário comum NÃO gerencia usuários
+    assert client.get("/api/admin/users", headers=th).status_code == 403
+    assert client.post("/api/admin/users", headers=th, json={
+        "username": "outro", "password": "senha12345"}).status_code == 403
+    # mas usa o painel normalmente (ex.: lista OS)
+    assert client.get("/api/admin/os", headers=th).status_code == 200
+    # admin redefine a senha do técnico
+    r = client.put(f"/api/admin/users/{uid}", headers=h, json={"password": "nova-senha-tec-9"})
+    assert r.status_code == 200, r.text
+    assert client.post("/api/admin/login", json={
+        "username": "tecnico1", "password": "senha-tec-123"}).status_code == 401
+    assert client.post("/api/admin/login", json={
+        "username": "tecnico1", "password": "nova-senha-tec-9"}).status_code == 200
+    # proteção do admin inicial: não desativa nem exclui
+    admin_id = client.get("/api/admin/users", headers=h).json()[0]["id"]
+    assert client.put(f"/api/admin/users/{admin_id}", headers=h, json={"active": False}).status_code == 400
+    assert client.delete(f"/api/admin/users/{admin_id}", headers=h).status_code == 400
+    # desativar o técnico bloqueia o login dele
+    r = client.put(f"/api/admin/users/{uid}", headers=h, json={"active": False})
+    assert r.status_code == 200
+    assert client.post("/api/admin/login", json={
+        "username": "tecnico1", "password": "nova-senha-tec-9"}).status_code == 403
+    # excluir o técnico funciona; depois ele não entra mais
+    assert client.delete(f"/api/admin/users/{uid}", headers=h).status_code == 200
+    assert client.post("/api/admin/login", json={
+        "username": "tecnico1", "password": "nova-senha-tec-9"}).status_code == 401
+
+
+def test_store_settings_crud_and_public():
+    h = _login()
+    # público: dados reais da loja, sem nada sensível
+    r = client.get("/api/store-settings")
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["name"] == "Oliveira Games e Telefonia"
+    assert d["whatsapp_display"] == "(47) 99179-4545"
+    assert d["address"].startswith("Travessa Guilherme Krieger Júnior")
+    assert d["hours"].startswith("Seg")
+    assert "JWT" not in str(d) and "ADMIN" not in str(d) and "SECRET" not in str(d)
+    # admin edita; o público passa a ver os novos dados
+    r = client.put("/api/admin/store-settings", headers=h, json={
+        "name": "Oliveira Games e Telefonia", "whatsapp_number": "5547991794545",
+        "whatsapp_display": "(47) 99179-9999", "email": "oliveirabqx1717@gmail.com",
+        "address": d["address"], "cep": d["cep"], "reference": d["reference"],
+        "hours": "Seg–sex 08–19h · Sáb 08–15h", "instagram": d["instagram"],
+        "instagram_url": d["instagram_url"], "facebook_url": d["facebook_url"],
+        "cnpj": "", "welcome_message": "", "since": "Desde 2012"})
+    assert r.status_code == 200, r.text
+    assert r.json()["whatsapp_display"] == "(47) 99179-9999"
+    assert client.get("/api/store-settings").json()["hours"] == "Seg–sex 08–19h · Sáb 08–15h"
+    # WhatsApp inválido é rejeitado
+    r = client.put("/api/admin/store-settings", headers=h, json={
+        **d, "whatsapp_number": "abc"})
+    assert r.status_code == 400
+    # usuário comum não edita as configurações da loja
+    client.post("/api/admin/users", headers=h, json={
+        "username": "tec2", "password": "senha-tec-123", "is_admin": False})
+    r = client.post("/api/admin/login", json={"username": "tec2", "password": "senha-tec-123"})
+    th = {"Authorization": f"Bearer {r.json()['token']}"}
+    assert client.put("/api/admin/store-settings", headers=th, json={**d}).status_code == 403
+    # sem login, nem lê o endpoint do admin
+    assert client.get("/api/admin/store-settings").status_code == 401
+
+
+def test_ensure_admin_never_overwrites_password():
+    # ensure_admin com admin já existente não muda a senha (v5).
+    from app.auth import ensure_admin
+    from app.database import SessionLocal
+    db = SessionLocal()
+    try:
+        ensure_admin(db)
+        ensure_admin(db)
+    finally:
+        db.close()
+    assert client.post("/api/admin/login", json={
+        "username": "admin", "password": "senha-teste-123"}).status_code == 200

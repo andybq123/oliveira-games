@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { STORE, waLink } from '../api'
+import { useStoreSettings, waLinkFor } from '../api'
 
 /**
  * Assistência pública (v3): o cliente NÃO abre OS por aqui.
@@ -9,6 +9,7 @@ import { STORE, waLink } from '../api'
  * avalia e, se o cliente trouxer o aparelho, abre a OS e envia o protocolo.
  */
 export default function Assistencia() {
+  const store = useStoreSettings()
   const [form, setForm] = useState({ name: '', phone: '', device_type: 'celular', brand: '', model: '', problem: '' })
   const [sent, setSent] = useState(false)
   const [error, setError] = useState('')
@@ -34,7 +35,7 @@ export default function Assistencia() {
       </div>
 
       <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginTop: 28 }}>
-        <a className="btn yellow" href={waLink('Olá! Quero solicitar um orçamento de reparo. Meu aparelho é: ')} target="_blank" rel="noreferrer">💬 Solicitar orçamento</a>
+        <a className="btn yellow" href={waLinkFor(store.whatsapp_number, 'Olá! Quero solicitar um orçamento de reparo. Meu aparelho é: ')} target="_blank" rel="noreferrer">💬 Solicitar orçamento</a>
         <Link className="btn" to="/acompanhar">🔎 Consultar OS</Link>
       </div>
       <p style={{ color: 'var(--muted)', marginTop: 12 }}>
@@ -43,7 +44,7 @@ export default function Assistencia() {
 
       <h2 style={{ marginTop: 28 }}>Como funciona</h2>
       <ol style={{ color: 'var(--muted)', lineHeight: 1.8 }}>
-        <li>Você pede o orçamento aqui ou chama no WhatsApp {STORE.whatsapp}.</li>
+        <li>Você pede o orçamento aqui ou chama no WhatsApp {store.whatsapp_display}.</li>
         <li>Traz o aparelho na loja: a equipe registra, fotografa e abre a ordem de serviço.</li>
         <li>Você recebe o protocolo (ex.: OG-2026-0001) no WhatsApp.</li>
         <li>Acompanhe o status em <strong>Consultar OS</strong> com o protocolo.</li>

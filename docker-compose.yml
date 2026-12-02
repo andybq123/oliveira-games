@@ -20,6 +20,8 @@ services:
 
   caddy:
     image: caddy:2-alpine
+    environment:
+      - DOMAIN=${DOMAIN:-oliveiragames.com.br}
     ports:
       - "80:80"
       - "443:443"

@@ -5,7 +5,7 @@ import ProductPage from './pages/ProductPage'
 import Assistencia from './pages/Assistencia'
 import Acompanhar from './pages/Acompanhar'
 import Admin from './pages/Admin'
-import { LOGO_URL, LOGO_URL_REMOTE, STORE, applyTheme, initialTheme, waLink, type Theme } from './api'
+import { LOGO_URL, LOGO_URL_REMOTE, STORE, applyTheme, initialTheme, useStoreSettings, waLinkFor, type Theme } from './api'
 
 /** Logo sem fundo (PNG local). Se o arquivo local falhar, tenta a URL do Wix;
  * se essa também falhar, mostra a marca em texto — nunca uma imagem quebrada. */
@@ -26,6 +26,7 @@ export function Logo({ className }: { className?: string }) {
 }
 
 export default function App() {
+  const store = useStoreSettings()
   const [theme, setTheme] = useState<Theme>(() => initialTheme())
   const toggleTheme = () => {
     const next: Theme = theme === 'dark' ? 'light' : 'dark'
@@ -47,7 +48,7 @@ export default function App() {
           <button className="theme-toggle" onClick={toggleTheme} aria-label="Alternar tema claro e escuro">
             {theme === 'dark' ? '☀️ Claro' : '🌙 Escuro'}
           </button>
-          <a className="btn" href={waLink('Olá! Vim pelo site da Oliveira Games.')} target="_blank" rel="noreferrer">WhatsApp {STORE.whatsapp}</a>
+          <a className="btn" href={waLinkFor(store.whatsapp_number, 'Olá! Vim pelo site da Oliveira Games.')} target="_blank" rel="noreferrer">WhatsApp {store.whatsapp_display}</a>
         </nav>
       </header>
       <Routes>
@@ -61,7 +62,7 @@ export default function App() {
         <div className="container footer-grid">
           <div>
             <Logo className="logo-img footer-logo" />
-            <p>Loja de games e assistência técnica em Brusque/SC. {STORE.since}.</p>
+            <p>Loja de games e assistência técnica em Brusque/SC. {store.since}.</p>
           </div>
           <div>
             <h4>Loja</h4>
@@ -72,16 +73,16 @@ export default function App() {
           </div>
           <div>
             <h4>Contato</h4>
-            <p>{STORE.address}<br />{STORE.cep} — {STORE.reference}</p>
-            <p>WhatsApp: {STORE.whatsapp}<br />E-mail: {STORE.email}<br />Instagram: <a href={STORE.instagramUrl} target="_blank" rel="noreferrer">{STORE.instagram}</a></p>
+            <p>{store.address}<br />{store.cep}{store.reference ? ` — ${store.reference}` : ''}</p>
+            <p>WhatsApp: {store.whatsapp_display}<br />E-mail: {store.email}<br />Instagram: <a href={store.instagram_url} target="_blank" rel="noreferrer">{store.instagram}</a></p>
           </div>
           <div>
             <h4>Horário de funcionamento</h4>
-            <p>Segunda a sexta: 08h às 18h<br />Sábado: 08h às 15h<br />Domingo e feriados: fechado</p>
+            <p>{store.hours}</p>
           </div>
         </div>
         <div className="container footer-bottom">
-          <span>© {new Date().getFullYear()} Oliveira Games e Telefonia — Brusque/SC. Todos os direitos reservados.</span>
+          <span>© {new Date().getFullYear()} {store.name} — Brusque/SC. Todos os direitos reservados.</span>
         </div>
       </footer>
     </>

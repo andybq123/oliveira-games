@@ -1,7 +1,9 @@
 # Oliveira Games — oliveiragames.com.br
-# Caddy obtém o certificado HTTPS automaticamente (Let's Encrypt).
-# Aponte o DNS do domínio para o IP da VPS antes de subir.
-oliveiragames.com.br {
+# O domínio vem do .env (DOMAIN) — o instalador install-vps.sh pergunta o
+# domínio e escreve no .env. O Caddy obtém o certificado HTTPS
+# automaticamente (Let's Encrypt). Aponte o DNS do domínio para o IP da
+# VPS antes de subir.
+{$DOMAIN} {
     encode gzip
     # API + uploads
     handle /api/* {

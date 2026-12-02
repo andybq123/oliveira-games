@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { authHeaders, brl, fetchCategories, lookupImei, type CashEntry, type Category, type Customer, type PrinterSettings, type Product, type ServiceItem } from '../api'
+import { authHeaders, brl, fetchCategories, lookupImei, type CashEntry, type Category, type Customer, type PrinterSettings, type Product, type ServiceItem, type StoreSettings } from '../api'
 import PrintSheet, { type PrintOSData } from './PrintOS'
 
 const STATUSES = ['recebido', 'em_analise', 'aguardando_aprovacao', 'aprovado', 'aguardando_peca', 'em_reparo', 'pronto', 'entregue', 'cancelado']
@@ -41,11 +41,11 @@ interface Stats {
   low_stock: { id: number; name: string; stock: number; status: string }[];
 }
 
-type Tab = 'resumo' | 'vendas' | 'os' | 'produtos' | 'categorias' | 'servicos' | 'clientes' | 'caixa' | 'conta'
+type Tab = 'resumo' | 'vendas' | 'os' | 'produtos' | 'categorias' | 'servicos' | 'clientes' | 'caixa' | 'usuarios' | 'loja' | 'conta'
 
 export default function Admin() {
   const [token, setToken] = useState(localStorage.getItem('og_token') || '')
-  const [email, setEmail] = useState('')
+  const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
   const [ok, setOk] = useState('')
@@ -101,10 +101,16 @@ export default function Admin() {
   const [tac, setTac] = useState<{ total: number; by_source: Record<string, number>; fourzerotwo_configured: boolean } | null>(null)
   // troca de senha
   const [pw, setPw] = useState({ current: '', next: '' })
+  // usuários da loja (v5: só admin cria/edita — não há auto-cadastro)
+  const [users, setUsers] = useState<{ id: number; username: string; email: string; name: string; is_admin: boolean; active: boolean }[]>([])
+  const [uf, setUf] = useState({ id: 0, username: '', name: '', email: '', password: '', is_admin: false })
+  // configurações da loja (v5: aba Loja)
+  const [store, setStore] = useState<StoreSettings | null>(null)
+  const [storef, setStoref] = useState<StoreSettings>({ name: '', whatsapp_number: '', whatsapp_display: '', email: '', address: '', cep: '', reference: '', hours: '', instagram: '', instagram_url: '', facebook_url: '', cnpj: '', welcome_message: '', since: '' })
 
   const load = async () => {
     const h = authHeaders()
-    const [s, o, p, c, v, b, t, sv, cu, ca, cs, pr] = await Promise.all([
+    const [s, o, p, c, v, b, t, sv, cu, ca, cs, pr, us, st] = await Promise.all([
       fetch('/api/admin/stats', { headers: h }),
       fetch('/api/admin/os', { headers: h }),
       fetch('/api/admin/products', { headers: h }),
@@ -117,6 +123,8 @@ export default function Admin() {
       fetch('/api/admin/cash', { headers: h }),
       fetch(`/api/admin/cash/summary?date_from=${cashDate}&date_to=${cashDate}`, { headers: h }),
       fetch('/api/admin/printer', { headers: h }),
+      fetch('/api/admin/users', { headers: h }),
+      fetch('/api/admin/store-settings', { headers: h }),
     ])
     if (s.ok) setStats(await s.json())
     if (o.ok) setOsList(await o.json())
@@ -130,13 +138,15 @@ export default function Admin() {
     if (ca.ok) setCash(await ca.json())
     if (cs.ok) setCashSummary(await cs.json())
     if (pr.ok) { const d = await pr.json(); setPrinter(d); setPrintf(d) }
+    if (us.ok) setUsers(await us.json())
+    if (st.ok) { const d = await st.json(); setStore(d); setStoref(d) }
   }
   useEffect(() => { if (token) { load(); fetchCategories().then(setCategories) } }, [token]) // eslint-disable-line
 
   const login = async (e: React.FormEvent) => {
     e.preventDefault(); setError('')
-    const r = await fetch('/api/admin/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) })
-    if (!r.ok) { setError('E-mail ou senha inválidos.'); return }
+    const r = await fetch('/api/admin/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) })
+    if (!r.ok) { setError('Usuário ou senha inválidos.'); return }
     const d = await r.json()
     localStorage.setItem('og_token', d.token)
     setToken(d.token)
@@ -145,6 +155,43 @@ export default function Admin() {
   const api = async (url: string, method: string, body?: unknown) => {
     const r = await fetch(url, { method, headers: authHeaders(), body: body === undefined ? undefined : JSON.stringify(body) })
     return r
+  }
+
+  const saveUser = async (e: React.FormEvent) => {
+    e.preventDefault(); setError('')
+    if (uf.id > 0) {
+      const body: Record<string, unknown> = { name: uf.name, email: uf.email, is_admin: uf.is_admin }
+      if (uf.password) body.password = uf.password
+      const r = await api(`/api/admin/users/${uf.id}`, 'PUT', body)
+      if (!r.ok) { const d = await r.json().catch(() => ({})); setError(d.detail || 'Falha ao salvar o usuário.'); return }
+      setOk('Usuário atualizado.')
+    } else {
+      const r = await api('/api/admin/users', 'POST', { username: uf.username, name: uf.name, email: uf.email, password: uf.password, is_admin: uf.is_admin })
+      if (!r.ok) { const d = await r.json().catch(() => ({})); setError(d.detail || 'Falha ao criar o usuário.'); return }
+      setOk('Usuário criado. Ele já pode entrar com o usuário e a senha definidos.')
+    }
+    setUf({ id: 0, username: '', name: '', email: '', password: '', is_admin: false })
+    load()
+  }
+  const toggleUserActive = async (u: { id: number; username: string; active: boolean }) => {
+    const r = await api(`/api/admin/users/${u.id}`, 'PUT', { active: !u.active })
+    if (!r.ok) { const d = await r.json().catch(() => ({})); setError(d.detail || 'Falha ao alterar o usuário.'); return }
+    setOk(u.active ? 'Usuário desativado.' : 'Usuário ativado.')
+    load()
+  }
+  const deleteUser = async (u: { id: number; username: string }) => {
+    if (!confirm(`Excluir o usuário ${u.username}?`)) return
+    const r = await api(`/api/admin/users/${u.id}`, 'DELETE')
+    if (!r.ok) { const d = await r.json().catch(() => ({})); setError(d.detail || 'Falha ao excluir o usuário.'); return }
+    setOk('Usuário excluído.')
+    load()
+  }
+  const saveStore = async (e: React.FormEvent) => {
+    e.preventDefault(); setError('')
+    const r = await api('/api/admin/store-settings', 'PUT', storef)
+    if (!r.ok) { const d = await r.json().catch(() => ({})); setError(d.detail || 'Falha ao salvar os dados da loja.'); return }
+    const d = await r.json(); setStore(d); setStoref(d)
+    setOk('Dados da loja salvos. O site e a impressão da OS já usam os novos dados.')
   }
 
   const updateOsStatus = async (id: number, status: string) => {
@@ -391,10 +438,10 @@ export default function Admin() {
     return (
       <section className="container">
         <h1>Área da loja</h1>
-        <p style={{ color: 'var(--muted)' }}>Acesso restrito à equipe da Oliveira Games. Use o e-mail e a senha definidos em ADMIN_EMAIL / ADMIN_PASSWORD no primeiro acesso.</p>
+        <p style={{ color: 'var(--muted)' }}>Acesso restrito à equipe da Oliveira Games. No primeiro acesso, use o usuário <b>admin</b> e a senha gerada na instalação (mostrada uma vez ao final do install-vps.sh). Depois troque a senha em Conta.</p>
         <form onSubmit={login}>
-          <label>E-mail</label><input value={email} onChange={e => setEmail(e.target.value)} type="email" />
-          <label>Senha</label><input value={password} onChange={e => setPassword(e.target.value)} type="password" />
+          <label>Usuário</label><input value={username} onChange={e => setUsername(e.target.value)} autoComplete="username" placeholder="admin" />
+          <label>Senha</label><input value={password} onChange={e => setPassword(e.target.value)} type="password" autoComplete="current-password" />
           <button className="btn" style={{ marginTop: 16 }}>Entrar</button>
         </form>
         {error && <p className="error">{error}</p>}
@@ -408,9 +455,9 @@ export default function Admin() {
       {ok && <p className="ok-msg">{ok}</p>}
       {error && <p className="error">{error}</p>}
       <div className="filters">
-        {(['resumo', 'vendas', 'os', 'servicos', 'clientes', 'caixa', 'produtos', 'categorias', 'conta'] as Tab[]).map(t => (
+        {(['resumo', 'vendas', 'os', 'servicos', 'clientes', 'caixa', 'produtos', 'categorias', 'usuarios', 'loja', 'conta'] as Tab[]).map(t => (
           <button key={t} className={tab === t ? 'active' : ''} onClick={() => { setTab(t); setOk(''); setError('') }}>
-            {{ resumo: 'Resumo', vendas: 'Vendas', os: 'Assistência', servicos: 'Serviços', clientes: 'Clientes', caixa: 'Caixa', produtos: 'Produtos', categorias: 'Categorias', conta: 'Conta' }[t]}
+            {{ resumo: 'Resumo', vendas: 'Vendas', os: 'Assistência', servicos: 'Serviços', clientes: 'Clientes', caixa: 'Caixa', produtos: 'Produtos', categorias: 'Categorias', usuarios: 'Usuários', loja: 'Loja', conta: 'Conta' }[t]}
           </button>
         ))}
         <button onClick={() => { localStorage.removeItem('og_token'); setToken('') }}>Sair</button>
@@ -1028,6 +1075,137 @@ export default function Admin() {
             <button className="btn">Criar</button>
           </form>
           <p style={{ color: 'var(--muted)' }}>Para excluir uma categoria, use a API: DELETE /api/admin/categories/{"{id}"} (só permite se não tiver subcategorias nem produtos).</p>
+        </>
+      )}
+
+      {tab === 'usuarios' && (
+        <>
+          <h2>Usuários da loja</h2>
+          <p style={{ color: 'var(--muted)' }}>
+            Não existe auto-cadastro: só um administrador cria usuários por aqui.
+            O usuário <b>admin</b> inicial não pode ser desativado nem excluído.
+          </p>
+          <form onSubmit={saveUser} style={{ maxWidth: 'none' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+              <div>
+                <label>Usuário (login){uf.id === 0 && ' *'}</label>
+                <input value={uf.username} onChange={e => setUf({ ...uf, username: e.target.value })} disabled={uf.id > 0} placeholder="ex.: anderson" />
+              </div>
+              <div>
+                <label>Nome</label>
+                <input value={uf.name} onChange={e => setUf({ ...uf, name: e.target.value })} placeholder="Nome da pessoa" />
+              </div>
+              <div>
+                <label>E-mail (opcional)</label>
+                <input type="email" value={uf.email} onChange={e => setUf({ ...uf, email: e.target.value })} />
+              </div>
+              <div>
+                <label>{uf.id > 0 ? 'Nova senha (deixe em branco para manter)' : 'Senha (mín. 8 caracteres) *'}</label>
+                <input type="password" value={uf.password} onChange={e => setUf({ ...uf, password: e.target.value })} autoComplete="new-password" />
+              </div>
+              <div>
+                <label>
+                  <input type="checkbox" checked={uf.is_admin} onChange={e => setUf({ ...uf, is_admin: e.target.checked })} style={{ width: 'auto' }} /> Administrador (pode gerenciar usuários e a loja)
+                </label>
+              </div>
+            </div>
+            <button className="btn" style={{ marginTop: 16 }}>{uf.id > 0 ? 'Salvar alterações' : 'Criar usuário'}</button>
+            {uf.id > 0 && <button type="button" className="btn ghost" style={{ marginLeft: 8 }} onClick={() => setUf({ id: 0, username: '', name: '', email: '', password: '', is_admin: false })}>Cancelar edição</button>}
+          </form>
+          <table style={{ marginTop: 16 }}>
+            <thead><tr><th>Usuário</th><th>Nome</th><th>E-mail</th><th>Admin</th><th>Status</th><th>Ações</th></tr></thead>
+            <tbody>
+              {users.map(u => (
+                <tr key={u.id}>
+                  <td>{u.username}</td>
+                  <td>{u.name}</td>
+                  <td>{u.email || '—'}</td>
+                  <td>{u.is_admin ? 'Sim' : 'Não'}</td>
+                  <td>{u.active ? 'Ativo' : 'Desativado'}</td>
+                  <td>
+                    <button className="btn ghost" onClick={() => setUf({ id: u.id, username: u.username, name: u.name, email: u.email, password: '', is_admin: u.is_admin })}>Editar</button>{' '}
+                    {u.username !== 'admin' && (
+                      <>
+                        <button className="btn ghost" onClick={() => toggleUserActive(u)}>{u.active ? 'Desativar' : 'Ativar'}</button>{' '}
+                        <button className="btn ghost" onClick={() => deleteUser(u)}>Excluir</button>
+                      </>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+
+      {tab === 'loja' && (
+        <>
+          <h2>Dados da loja</h2>
+          <p style={{ color: 'var(--muted)' }}>
+            Estes dados aparecem no site (rodapé, contatos, WhatsApp), no pedido de orçamento e na impressão da OS. Altere aqui e o site passa a usar os novos dados.
+          </p>
+          <form onSubmit={saveStore} style={{ maxWidth: 'none' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+              <div>
+                <label>Nome da loja</label>
+                <input value={storef.name} onChange={e => setStoref({ ...storef, name: e.target.value })} />
+              </div>
+              <div>
+                <label>WhatsApp — número (só dígitos, com DDI+DDD)</label>
+                <input value={storef.whatsapp_number} onChange={e => setStoref({ ...storef, whatsapp_number: e.target.value })} placeholder="5547991794545" />
+              </div>
+              <div>
+                <label>WhatsApp — como aparece no site</label>
+                <input value={storef.whatsapp_display} onChange={e => setStoref({ ...storef, whatsapp_display: e.target.value })} placeholder="(47) 99179-4545" />
+              </div>
+              <div>
+                <label>E-mail</label>
+                <input type="email" value={storef.email} onChange={e => setStoref({ ...storef, email: e.target.value })} />
+              </div>
+              <div>
+                <label>Endereço</label>
+                <input value={storef.address} onChange={e => setStoref({ ...storef, address: e.target.value })} />
+              </div>
+              <div>
+                <label>CEP</label>
+                <input value={storef.cep} onChange={e => setStoref({ ...storef, cep: e.target.value })} />
+              </div>
+              <div>
+                <label>Ponto de referência</label>
+                <input value={storef.reference} onChange={e => setStoref({ ...storef, reference: e.target.value })} />
+              </div>
+              <div>
+                <label>Horário de funcionamento</label>
+                <input value={storef.hours} onChange={e => setStoref({ ...storef, hours: e.target.value })} />
+              </div>
+              <div>
+                <label>Instagram</label>
+                <input value={storef.instagram} onChange={e => setStoref({ ...storef, instagram: e.target.value })} placeholder="@oliveirabqx" />
+              </div>
+              <div>
+                <label>Link do Instagram</label>
+                <input value={storef.instagram_url} onChange={e => setStoref({ ...storef, instagram_url: e.target.value })} />
+              </div>
+              <div>
+                <label>Link do Facebook</label>
+                <input value={storef.facebook_url} onChange={e => setStoref({ ...storef, facebook_url: e.target.value })} />
+              </div>
+              <div>
+                <label>CNPJ (opcional)</label>
+                <input value={storef.cnpj} onChange={e => setStoref({ ...storef, cnpj: e.target.value })} />
+              </div>
+              <div>
+                <label>Desde quando</label>
+                <input value={storef.since} onChange={e => setStoref({ ...storef, since: e.target.value })} placeholder="Desde 2012" />
+              </div>
+              <div>
+                <label>Mensagem de boas-vindas (opcional)</label>
+                <input value={storef.welcome_message} onChange={e => setStoref({ ...storef, welcome_message: e.target.value })} />
+              </div>
+            </div>
+            <button className="btn" style={{ marginTop: 16 }}>Salvar dados da loja</button>
+          </form>
+          {store && <p style={{ color: 'var(--muted)' }}>Em uso no site: {store.name} · WhatsApp {store.whatsapp_display} · {store.address} · {store.hours}.</p>}
         </>
       )}
 

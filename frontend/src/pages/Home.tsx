@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Logo } from '../App'
-import { STORE, brl, fetchCategories, fetchProducts, waLink, type Category, type Product } from '../api'
+import { STORE, brl, fetchCategories, fetchProducts, useStoreSettings, waLinkFor, type Category, type Product } from '../api'
 
 export default function Home() {
+  const store = useStoreSettings()
   const [products, setProducts] = useState<Product[]>([])
   const [categories, setCategories] = useState<Category[]>([])
   const [cat, setCat] = useState('')
@@ -26,7 +27,7 @@ export default function Home() {
         <div className="container">
           <Logo className="hero-logo" />
           <h1>Games, celulares e <span>assistência técnica</span> em Brusque/SC</h1>
-          <p>Consoles, jogos, PCs gamer e celulares novos e seminovos, com assistência técnica própria, orçamento imediato e garantia da loja. {STORE.since} atendendo Brusque e região.</p>
+          <p>Consoles, jogos, PCs gamer e celulares novos e seminovos, com assistência técnica própria, orçamento imediato e garantia da loja. {store.since} atendendo Brusque e região.</p>
           <div className="badges">
             <span className="badge">🎮 Consoles e jogos</span>
             <span className="badge">📱 Celulares novos e seminovos</span>
@@ -82,7 +83,7 @@ export default function Home() {
       <section style={{ background: 'var(--bg2)' }}>
         <div className="container">
           <h2>Sobre a loja</h2>
-          <p className="sub">A Oliveira Games e Telefonia atua em Brusque/SC {STORE.since.toLowerCase()}, com loja física, venda de consoles, jogos, PCs gamer e celulares, e assistência técnica própria para celular, console e computador.</p>
+          <p className="sub">A {store.name} atua em Brusque/SC {store.since.toLowerCase()}, com loja física, venda de consoles, jogos, PCs gamer e celulares, e assistência técnica própria para celular, console e computador.</p>
           <h2>Assistência técnica</h2>
           <p className="sub">Orçamento imediato, reparos Samsung e transferência de dados. A ordem de serviço é aberta pela loja — você recebe o protocolo no WhatsApp e acompanha o reparo pelo site.</p>
           <div className="grid">
@@ -100,9 +101,9 @@ export default function Home() {
           <h2>Marcas com que trabalhamos</h2>
           <p className="sub">Microsoft · Samsung · Apple · Xiaomi · Sony</p>
           <h2>Onde estamos</h2>
-          <p>{STORE.address} — {STORE.cep} ({STORE.reference}).</p>
-          <p>{STORE.hours}</p>
-          <a className="btn" href={waLink('Olá! Quero falar com a Oliveira Games.')} target="_blank" rel="noreferrer">Chamar no WhatsApp</a>{' '}
+          <p>{store.address} — {store.cep}{store.reference ? ` (${store.reference})` : ''}.</p>
+          <p>{store.hours}</p>
+          <a className="btn" href={waLinkFor(store.whatsapp_number, 'Olá! Quero falar com a Oliveira Games.')} target="_blank" rel="noreferrer">Chamar no WhatsApp</a>{' '}
           <a className="btn ghost" href="https://www.google.com/maps/search/?api=1&query=Travessa+Guilherme+Krieger+J%C3%BAnior+20+Brusque+SC" target="_blank" rel="noreferrer">Ver no mapa</a>
         </div>
       </section>

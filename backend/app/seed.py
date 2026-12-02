@@ -181,15 +181,57 @@ def seed_tac(db=None):
     return created
 
 
-def seed(db=None):
+# Dados reais da loja (v5) — semeados nas configurações da loja; tudo
+# editável depois no admin (aba Loja). Nada aqui é segredo.
+DEFAULT_STORE = {
+    "name": "Oliveira Games e Telefonia",
+    "whatsapp_number": "5547991794545",
+    "whatsapp_display": "(47) 99179-4545",
+    "email": "oliveirabqx1717@gmail.com",
+    "address": "Travessa Guilherme Krieger Júnior, nº 20, sala 2 – Centro I, Brusque/SC",
+    "cep": "CEP 88350-010",
+    "reference": "Próximo à Lemus Calçados",
+    "hours": "Seg–sex 08–18h · Sáb 08–15h · Dom e feriados fechado",
+    "instagram": "@oliveirabqx",
+    "instagram_url": "https://www.instagram.com/oliveirabqx/",
+    "facebook_url": "https://www.facebook.com/profile.php?id=100043805220273",
+    "cnpj": "",
+    "welcome_message": "",
+    "since": "Desde 2012",
+}
+
+
+def seed_store_settings(db=None):
+    """Cria a linha única de configurações da loja (v5) se não existir.
+    Nunca sobrescreve dados já editados pelo admin."""
+    from .models import StoreSettings
     db = db or SessionLocal()
-    cats = seed_categories(db)
+    if db.query(StoreSettings).first():
+        return 0
+    db.add(StoreSettings(id=1, **DEFAULT_STORE))
+    db.commit()
+    print("seed_store_settings: dados da loja criados (editáveis no admin > Loja)")
+    return 1
+
+
+def migrate_products_taxonomy(db, cats):
+    """Reclassifica produtos antigos (v1) para a taxonomia v2, sem criar nada."""
+    for p in db.query(Product).all():
+        if p.category in LEGACY_MAP and p.subcategory in ("", None):
+            cat, sub = LEGACY_MAP[p.category]
+            p.category, p.subcategory = cat, sub
+            p.category_id = cats[sub].id if sub in cats else cats[cat].id
+    db.commit()
+
+
+def seed_demo_products(db, cats) -> int:
+    """Catálogo de demonstração (37 produtos do site Wix) — v5: SÓ quando
+    SEED_DEMO=true. A instalação limpa (padrão) NÃO semeia produtos."""
     created = 0
     for name, cat, sub, price, old, status, desc, warranty, featured in PRODUCTS:
         slug = slugify(name)
         p = db.query(Product).filter(Product.slug == slug).first()
         if p:
-            # v2 reclassification: keep price/stock, fix taxonomy
             p.category, p.subcategory = cat, sub
             p.category_id = cats[sub].id if sub in cats else cats[cat].id
             continue
@@ -198,16 +240,28 @@ def seed(db=None):
                        price=price, old_price=old, status=status, description=desc,
                        warranty_months=warranty, featured=featured, specs={}))
         created += 1
-    # Migrate any other (non-seed) products still on v1 taxonomy.
-    for p in db.query(Product).all():
-        if p.category in LEGACY_MAP and p.subcategory in ("", None):
-            cat, sub = LEGACY_MAP[p.category]
-            p.category, p.subcategory = cat, sub
-            p.category_id = cats[sub].id if sub in cats else cats[cat].id
+    migrate_products_taxonomy(db, cats)
     db.commit()
     print(f"seed: {created} produtos criados ({len(PRODUCTS)} no catálogo)")
+    return created
+
+
+def seed(db=None):
+    """Seed da instalação LIMPA (v5, padrão): taxonomia, serviços fixos de
+    assistência, base TAC e dados da loja. Produtos, clientes, OS, vendas e
+    caixa NÃO são semeados — a loja cadastra o que é dela. Para a
+    demonstração com os 37 produtos do site antigo, SEED_DEMO=true."""
+    import os
+    db = db or SessionLocal()
+    cats = seed_categories(db)
+    created = 0
+    if os.environ.get("SEED_DEMO", "").lower() == "true":
+        created = seed_demo_products(db, cats)
+    else:
+        migrate_products_taxonomy(db, cats)
     seed_services(db)
     seed_tac(db)
+    seed_store_settings(db)
     return created
 
 

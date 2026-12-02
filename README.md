@@ -28,10 +28,13 @@ computador) e orçamento imediato.
 | **Clientes (v4)** | Cadastro com **CPF opcional e validado** (11 dígitos + verificadores; aceita com/sem máscara), exibido na OS impressa e no detalhe do cliente — **nunca** na consulta pública de OS |
 | **Caixa / financeiro (v4)** | OS entregue **e paga** e vendas pagas geram receita no caixa automaticamente (sem duplicar). Tela Caixa: saldo do dia, entradas/saídas, lançamento manual, **fechamento do dia** por método de pagamento e relatório (OS pagas no período, ticket médio) |
 | **Impressora térmica (v4)** | Configuração no admin (nome, largura 80mm, impressão automática ao criar OS, nº de vias, QZ Tray host/porta). Impressão via navegador (layout 80mm); impressão direta ESC/POS exige o QZ Tray no PC da loja — ver `docs/impressora-termica.md` |
+| **Instalação automática na VPS (v5)** | `install-vps.sh`: pergunta o domínio, gera as credenciais, sobe com HTTPS automático. Instalação limpa (só serviços de assistência; sem produtos) — ver `docs/instalacao-vps.md` |
+| **Primeiro admin (v5)** | Usuário **`admin`** com senha aleatória gerada na instalação (sem e-mail). Login por usuário; sem auto-cadastro — só um admin cria usuários (aba Usuários) |
+| **Dados da loja (v5)** | Nome, WhatsApp, endereço, horário, Instagram etc. editáveis no admin (aba Loja); o site e a impressão da OS leem do backend (`GET /api/store-settings`) |
 | **Produtos (admin)** | Criar/editar/excluir, com **foto** (upload JPG/PNG/WebP até 5 MB ou URL externa) |
 | **Agente Muse** | Conta separada do Muse no celular da loja: recebe foto + dados + problema e cria a OS via API (`/api/agent/intake`) — ver `docs/agent-muse.md`. Se informar o IMEI, marca/modelo são preenchidos pela base TAC |
 | **WhatsApp automático** | Evolution API avisa o cliente na abertura da OS e quando fica **pronto para retirada** — ver `docs/evolution-api.md` |
-| **Admin** | Login JWT (e-mail/senha), dashboard com vendas do dia/mês, OS por status e estoque baixo; troca de senha em `/admin` → Conta |
+| **Admin** | Login JWT (usuário/senha), dashboard com vendas do dia/mês, OS por status e estoque baixo; troca de senha em `/admin` → Conta; usuários em `/admin` → Usuários; dados da loja em `/admin` → Loja |
 
 ## Arquitetura
 
@@ -49,8 +52,9 @@ oliveira-games/
 ├── frontend/       React + Vite + TypeScript (SPA)
 │   └── public/logo.png   logo oficial sem fundo (PNG transparente)
 ├── docker-compose.yml   api + web (nginx) + caddy (HTTPS automático)
-├── Caddyfile       oliveiragames.com.br
-├── docs/           agent-muse.md, evolution-api.md, imei.md, impressora-termica.md
+├── Caddyfile       domínio via ${DOMAIN} do .env (HTTPS automático)
+├── install-vps.sh  instalação automática na VPS (pergunta o domínio, gera credenciais)
+├── docs/           agent-muse.md, evolution-api.md, imei.md, impressora-termica.md, instalacao-vps.md
 └── uploads/        fotos das OS e dos produtos (gitignored)
 ```
 
@@ -86,29 +90,31 @@ npm run dev   # http://localhost:5173 (proxy /api → :8000)
 
 ## Primeiro acesso (admin)
 
-O admin inicial é criado automaticamente na primeira subida a partir de
-`ADMIN_EMAIL` / `ADMIN_PASSWORD` do `.env` (padrão: `admin@oliveiragames.com.br`).
-**Troque a senha no primeiro acesso:** entre em `/admin` → aba **Conta** →
-“Alterar senha”, ou use `POST /api/admin/change-password` com o token JWT.
-Nunca deixe a senha padrão em produção.
+O primeiro admin é criado automaticamente na primeira subida: usuário
+**`admin`** com senha aleatória forte gerada na instalação. O
+`install-vps.sh` mostra a senha **uma vez** no final (e salva em
+`.admin-credentials`, chmod 600). **Troque a senha no primeiro acesso:**
+entre em `/admin` → aba **Conta** → “Alterar senha”, ou use
+`POST /api/admin/change-password` com o token JWT. Reinstalar nunca
+sobrescreve a senha. Não existe auto-cadastro: novos usuários só são
+criados por um admin logado (aba **Usuários**).
 
-## Deploy na VPS (Ubuntu)
+## Deploy na VPS (Ubuntu) — instalação automática
 
 ```bash
-# 1. Na VPS
-sudo apt update && sudo apt install -y docker.io docker-compose-plugin git
-# 2. Aponte o DNS: oliveiragames.com.br → IP da VPS
-# 3. Clone e suba
-git clone https://github.com/andybq123/oliveira-games.git
-cd oliveira-games
-cp .env.example .env
-nano .env   # preencha JWT_SECRET, ADMIN_PASSWORD, AGENT_API_KEY e (quando tiver) MP + Evolution
-docker compose up -d --build
-docker compose logs -f caddy   # confirme o certificado HTTPS
-curl https://oliveiragames.com.br/api/health
+# 1. Aponte o DNS: oliveiragames.com.br → IP da VPS
+# 2. Na VPS, rode o instalador (ele pergunta o domínio e gera as credenciais):
+curl -fsSL https://raw.githubusercontent.com/andybq123/oliveira-games/main/install-vps.sh -o install-vps.sh
+sudo bash install-vps.sh
+# ou, não interativo:
+sudo bash install-vps.sh --domain oliveiragames.com.br
 ```
 
-Atualizar depois: `git pull && docker compose up -d --build`.
+Detalhes, pré-requisitos e solução de problemas: `docs/instalacao-vps.md`.
+
+Atualizar depois: `cd /opt/oliveira-games && sudo bash install-vps.sh --domain oliveiragames.com.br`
+(ou `git pull && docker compose up -d --build` — o instalador não apaga
+o `.env`, o banco nem os uploads).
 
 > **Atenção:** o Caddy só emite o certificado se o DNS já apontar para a VPS.
 > Sem DNS, suba com o domínio comentado ou teste por IP primeiro.
@@ -141,7 +147,8 @@ Ver `.env.example`. Resumo:
 |---|---|
 | `DOMAIN`, `SITE_URL` | `oliveiragames.com.br` / `https://oliveiragames.com.br` |
 | `DATABASE_URL` | SQLite padrão; Postgres opcional |
-| `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Login do painel `/admin` |
+| `JWT_SECRET`, `ADMIN_USERNAME`, `ADMIN_PASSWORD` | Login do painel `/admin` (usuário `admin` + senha gerada; `ADMIN_EMAIL` é opcional) |
+| `SEED_DEMO` | `false` (padrão: instalação limpa, sem produtos) ou `true` (demonstração com os 37 produtos) |
 | `AGENT_API_KEY` | Chave `X-Agent-Key` do agente Muse |
 | `MP_ACCESS_TOKEN`, `MP_WEBHOOK_SECRET` | Mercado Pago (sem token → 503 + fallback WhatsApp) |
 | `EVOLUTION_API_URL`, `EVOLUTION_API_KEY`, `EVOLUTION_INSTANCE` | WhatsApp automático |
@@ -155,7 +162,7 @@ Ver `.env.example`. Resumo:
 - **Agente Muse:** `AGENT_API_KEY` — gerar uma chave longa e colocar na conta do Muse do celular da loja (ver `docs/agent-muse.md`).
 - **FourZeroTwo (opcional):** só se quiser o fallback online de IMEI quando o TAC não existir na base local — 3 grátis/dia, depois US$ 0,012/consulta (ver `docs/imei.md`). Sem a chave, a consulta de IMEI continua funcionando offline.
 
-## Status das APIs (v4)
+## Status das APIs (v5)
 
 | Endpoint | Descrição |
 |---|---|
@@ -170,7 +177,10 @@ Ver `.env.example`. Resumo:
 | `GET /api/admin/imei/lookup?imei=...` | Decodifica IMEI (admin/agente; local → FourZeroTwo) |
 | `GET /api/admin/tac/status`, `POST /api/admin/tac/import` | Base TAC: contagens e importação completa |
 | `GET/PATCH /api/admin/budget-requests` | Pedidos de orçamento |
-| `POST /api/admin/login`, `POST /api/admin/change-password` | Auth do painel (JWT) |
+| `POST /api/admin/login`, `POST /api/admin/change-password` | Auth do painel (JWT, login por usuário) |
+| `GET /api/store-settings` | Dados públicos da loja (nome, WhatsApp, endereço, horário) |
+| `GET/PUT /api/admin/store-settings` | Dados da loja (admin) |
+| `GET/POST/PUT/DELETE /api/admin/users` | Usuários da loja (só admin; sem auto-cadastro) |
 | `GET/POST/PUT/DELETE /api/admin/categories` | Taxonomia |
 | `GET/POST/PUT/DELETE /api/admin/products`, `POST/DELETE .../photo` | Produtos + foto |
 | `GET /api/admin/sales`, `POST /api/admin/sales`, `PATCH /api/admin/sales/{id}`, `PATCH /api/admin/orders/{id}` | Vendas balcão + online |

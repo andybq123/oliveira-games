@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
+import { useStoreSettings } from '../api'
 
 const STEPS = ['recebido', 'em_analise', 'aguardando_peca', 'em_reparo', 'pronto', 'entregue']
 const LABELS: Record<string, string> = {
@@ -10,6 +11,7 @@ const LABELS: Record<string, string> = {
 interface OSInfo { protocol: string; device_type: string; brand: string; model: string; problem: string; status: string; status_label: string; price_estimate: number | null; price_final: number | null; created_at: string; customer_name: string }
 
 export default function Acompanhar() {
+  const store = useStoreSettings()
   const [params] = useSearchParams()
   const [proto, setProto] = useState(params.get('protocolo') || '')
   const [os, setOs] = useState<OSInfo | null>(null)
@@ -47,7 +49,7 @@ export default function Acompanhar() {
               ))}
             </ul>
           )}
-          {os.status === 'pronto' && <p className="ok-msg">✅ Seu aparelho está pronto! Retire na loja: Travessa Guilherme Krieger Júnior, nº 20, sala 2 – Centro I, Brusque/SC. Seg–sex 08–18h, sáb 08–15h.</p>}
+          {os.status === 'pronto' && <p className="ok-msg">✅ Seu aparelho está pronto! Retire na loja: {store.address}. {store.hours}.</p>}
         </div>
       )}
     </section>
