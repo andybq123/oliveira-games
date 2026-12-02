@@ -1,4 +1,5 @@
-"""SQLAlchemy models: Product, Customer, ServiceOrder, Order, Notification, AdminUser."""
+"""SQLAlchemy models: Category, Product, Customer, ServiceOrder, OSHistory,
+Order, Sale, Notification, AdminUser."""
 import enum
 from datetime import datetime, timezone
 
@@ -38,13 +39,39 @@ OS_LABELS = {
     "cancelado": "Cancelado",
 }
 
+# Ordered timeline for the public tracker (cancelado is shown separately).
+OS_TIMELINE = ["recebido", "em_analise", "em_reparo", "pronto", "entregue"]
+
+
+class Category(Base):
+    """Top-level category (parent_id NULL) or subcategory (parent_id set).
+
+    Seeded taxonomy (v2):
+      Games > Jogos, Acessórios, Controles, Consoles
+      Celulares > Novos, Seminovos, Carregadores
+      PC Gamer > Computadores, Acessórios
+      Áudio > Caixas de som, Fones, Outros
+    """
+    __tablename__ = "categories"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(80), nullable=False)
+    slug = Column(String(80), unique=True, index=True, nullable=False)
+    parent_id = Column(Integer, ForeignKey("categories.id"), nullable=True, index=True)
+    sort_order = Column(Integer, default=0)
+    created_at = Column(DateTime, default=now)
+    parent = relationship("Category", remote_side=[id], backref="children")
+
 
 class Product(Base):
     __tablename__ = "products"
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(255), nullable=False)
     slug = Column(String(255), unique=True, index=True, nullable=False)
-    category = Column(String(80), nullable=False, index=True)  # console, celular, pc, acessorio, audio, jogo
+    # category: top-level slug (games, celulares, pc-gamer, audio) — kept for
+    # backward compatibility with v1 clients. subcategory: subcategory slug.
+    category = Column(String(80), nullable=False, index=True)
+    subcategory = Column(String(80), default="", index=True)
+    category_id = Column(Integer, ForeignKey("categories.id"), nullable=True)
     price = Column(Float, nullable=True)  # None = consultar
     old_price = Column(Float, nullable=True)
     stock = Column(Integer, default=1)
@@ -88,11 +115,27 @@ class ServiceOrder(Base):
     price_final = Column(Float, nullable=True)
     photos = Column(JSON, default=list)  # list of /uploads/os/{protocol}/file.jpg
     created_by = Column(String(30), default="loja")  # loja | agente_muse | site
-    notes = Column(Text, default="")
+    notes = Column(Text, default="")  # internal comments (never shown publicly)
     created_at = Column(DateTime, default=now)
     updated_at = Column(DateTime, default=now, onupdate=now)
     customer = relationship("Customer", back_populates="orders")
     notifications = relationship("Notification", back_populates="service_order")
+    history = relationship("OSHistory", back_populates="service_order",
+                           order_by="OSHistory.created_at")
+
+
+class OSHistory(Base):
+    """Status timeline for a service order (v2). One row per transition,
+    plus the initial 'recebido' row created with the OS."""
+    __tablename__ = "os_history"
+    id = Column(Integer, primary_key=True, index=True)
+    os_id = Column(Integer, ForeignKey("service_orders.id"), nullable=False, index=True)
+    from_status = Column(String(30), default="")
+    to_status = Column(String(30), nullable=False)
+    note = Column(Text, default="")
+    created_by = Column(String(80), default="")  # admin e-mail or "agente_muse"
+    created_at = Column(DateTime, default=now)
+    service_order = relationship("ServiceOrder", back_populates="history")
 
 
 class Order(Base):
@@ -111,6 +154,30 @@ class Order(Base):
     created_at = Column(DateTime, default=now)
     updated_at = Column(DateTime, default=now, onupdate=now)
     product = relationship("Product")
+
+
+class Sale(Base):
+    """Counter (physical store) sale — v2 sales module.
+
+    items: [{product_id, name, qty, unit_price}] — product snapshot kept so
+    the sale survives later product edits/deletes.
+    channel: fisica | online (online sales are also mirrored here when they
+    are confirmed; the raw Order rows remain the source for MP/webhook).
+    payment_method: dinheiro | pix | cartao | mercado_pago
+    status: pendente | pago | cancelado | entregue
+    """
+    __tablename__ = "sales"
+    id = Column(Integer, primary_key=True, index=True)
+    channel = Column(String(20), default="fisica", index=True)
+    items = Column(JSON, default=list)
+    total = Column(Float, nullable=False, default=0)
+    payment_method = Column(String(40), default="dinheiro")
+    status = Column(String(30), default="pago", index=True)
+    customer_name = Column(String(255), default="")
+    customer_phone = Column(String(40), default="")
+    order_id = Column(Integer, ForeignKey("orders.id"), nullable=True)
+    created_at = Column(DateTime, default=now)
+    updated_at = Column(DateTime, default=now, onupdate=now)
 
 
 class Notification(Base):

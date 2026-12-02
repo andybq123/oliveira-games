@@ -34,6 +34,8 @@ export default function ProductPage() {
     <section className="container">
       <Link to="/">← Voltar à loja</Link>
       <h1 style={{ marginTop: 16 }}>{p.name}</h1>
+      <p style={{ color: 'var(--muted)' }}>{p.category}{p.subcategory ? ` / ${p.subcategory}` : ''}</p>
+      {p.image_url && <img src={p.image_url} alt={p.name} style={{ maxWidth: 420, width: '100%', borderRadius: 12, marginBottom: 12 }} />}
       <p style={{ color: 'var(--muted)' }}>{p.description}</p>
       <p>{p.warranty_months ? `Garantia: ${p.warranty_months} ${p.warranty_months === 1 ? 'mês' : 'meses'}` : 'Consulte a garantia com a loja.'}</p>
       <p>{p.old_price && <span className="old">{brl(p.old_price)}</span>} <span className="price" style={{ fontSize: '1.8rem' }}>{brl(p.price)}</span></p>

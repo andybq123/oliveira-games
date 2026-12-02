@@ -1,25 +1,73 @@
 export interface Product {
-  id: number; name: string; slug: string; category: string;
+  id: number; name: string; slug: string; category: string; subcategory: string;
+  category_id: number | null;
   price: number | null; old_price: number | null; stock: number; status: string;
   description: string; specs: Record<string, unknown>; warranty_months: number | null;
   image_url: string; featured: boolean;
+}
+export interface Category {
+  id: number; name: string; slug: string; parent_id: number | null;
+  children: Category[];
 }
 export const API = '';
 export const WA_NUMBER = '5547991794545';
 export const waLink = (msg: string) => `https://wa.me/${WA_NUMBER}?text=${encodeURIComponent(msg)}`;
 
+/** Logo oficial da loja (site Wix). Link remoto — nenhum binário commitado. */
+export const LOGO_URL =
+  'https://static.wixstatic.com/media/75b4df_5977ab2783064424b7cf120b71edfb36~mv2.jpeg/v1/fill/w_519,h_210,al_c,q_80,usm_0.66_1.00_0.01,enc_avif,quality_auto/75b4df_5977ab2783064424b7cf120b71edfb36~mv2.jpeg';
+
+export const STORE = {
+  name: 'Oliveira Games e Telefonia',
+  address: 'Travessa Guilherme Krieger Júnior, nº 20, sala 2 – Centro I, Brusque/SC',
+  cep: 'CEP 88350-010',
+  reference: 'Próximo à Lemus Calçados',
+  whatsapp: '(47) 99179-4545',
+  email: 'oliveirabqx1717@gmail.com',
+  instagram: '@oliveirabqx',
+  instagramUrl: 'https://www.instagram.com/oliveirabqx/',
+  facebookUrl: 'https://www.facebook.com/profile.php?id=100043805220273',
+  hours: 'Seg–sex 08–18h · Sáb 08–15h · Dom e feriados fechado',
+  since: 'Desde 2012',
+};
+
 export const brl = (v: number | null | undefined) =>
   v == null ? 'Consultar' : v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 
-export const CATEGORIES: { id: string; label: string }[] = [
-  { id: '', label: 'Todos' },
-  { id: 'console', label: 'Consoles' },
-  { id: 'celular', label: 'Celulares' },
-  { id: 'pc', label: 'PC Gamer' },
-  { id: 'jogo', label: 'Jogos' },
-  { id: 'acessorio', label: 'Acessórios' },
-  { id: 'audio', label: 'Áudio' },
+/** Fallback estático caso a API de categorias falhe (mesma taxonomia do seed). */
+export const CATEGORIES_FALLBACK: Category[] = [
+  { id: 1, name: 'Games', slug: 'games', parent_id: null, children: [
+    { id: 5, name: 'Jogos', slug: 'jogos', parent_id: 1, children: [] },
+    { id: 6, name: 'Acessórios', slug: 'acessorios', parent_id: 1, children: [] },
+    { id: 7, name: 'Controles', slug: 'controles', parent_id: 1, children: [] },
+    { id: 8, name: 'Consoles', slug: 'consoles', parent_id: 1, children: [] },
+  ]},
+  { id: 2, name: 'Celulares', slug: 'celulares', parent_id: null, children: [
+    { id: 9, name: 'Novos', slug: 'novos', parent_id: 2, children: [] },
+    { id: 10, name: 'Seminovos', slug: 'seminovos', parent_id: 2, children: [] },
+    { id: 11, name: 'Carregadores', slug: 'carregadores', parent_id: 2, children: [] },
+  ]},
+  { id: 3, name: 'PC Gamer', slug: 'pc-gamer', parent_id: null, children: [
+    { id: 12, name: 'Computadores', slug: 'computadores', parent_id: 3, children: [] },
+    { id: 13, name: 'Acessórios', slug: 'acessorios-pc', parent_id: 3, children: [] },
+  ]},
+  { id: 4, name: 'Áudio', slug: 'audio', parent_id: null, children: [
+    { id: 14, name: 'Caixas de som', slug: 'caixas-de-som', parent_id: 4, children: [] },
+    { id: 15, name: 'Fones', slug: 'fones', parent_id: 4, children: [] },
+    { id: 16, name: 'Outros', slug: 'outros-audio', parent_id: 4, children: [] },
+  ]},
 ];
+
+export async function fetchCategories(): Promise<Category[]> {
+  try {
+    const r = await fetch(`${API}/api/categories`);
+    if (!r.ok) throw new Error();
+    const data = await r.json();
+    return data.length ? data : CATEGORIES_FALLBACK;
+  } catch {
+    return CATEGORIES_FALLBACK;
+  }
+}
 
 export async function fetchProducts(params: Record<string, string> = {}): Promise<Product[]> {
   const q = new URLSearchParams(params).toString();

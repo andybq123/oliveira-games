@@ -1,15 +1,16 @@
-"""Oliveira Games API — FastAPI.
+"""Oliveira Games API — FastAPI (v2).
 
-Public: products, orders (WhatsApp / Mercado Pago), OS lookup, health.
+Public: categories, products, orders (WhatsApp / Mercado Pago), OS lookup, health.
 Agent: POST /api/agent/intake (+ /intake-json) with X-Agent-Key.
-Admin: JWT login + CRUD products/customers/OS + stats.
+Admin: JWT login + CRUD products/categories/customers/OS/sales + stats.
 """
 import logging
 import os
 import re
 import shutil
 import urllib.parse
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import httpx
@@ -17,14 +18,15 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from .auth import create_token, ensure_admin, get_current_admin, verify_password
+from .auth import create_token, ensure_admin, get_current_admin, hash_password, verify_password
 from .database import Base, SessionLocal, engine, get_db
 from .evolution import configured as evo_configured, os_created_message, os_ready_message, send_text
-from .models import (AdminUser, Customer, Notification, Order, OS_LABELS, Product,
-                     ProductStatus, ServiceOrder)
-from .seed import seed as seed_products, slugify
+from .models import (AdminUser, Category, Customer, Notification, Order, OS_LABELS,
+                     OS_TIMELINE, OSHistory, Product, ProductStatus, Sale, ServiceOrder)
+from .seed import LEGACY_MAP, seed as seed_products, slugify
 
 log = logging.getLogger("oliveira")
 logging.basicConfig(level=logging.INFO)
@@ -35,8 +37,12 @@ AGENT_API_KEY = os.environ.get("AGENT_API_KEY", "")
 MP_ACCESS_TOKEN = os.environ.get("MP_ACCESS_TOKEN", "")
 UPLOADS_DIR = Path(os.environ.get("UPLOADS_DIR", "uploads"))
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+PRODUCT_PHOTOS_DIR = UPLOADS_DIR / "products"
+PRODUCT_PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
+MAX_PHOTO_BYTES = 5 * 1024 * 1024
+PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
-app = FastAPI(title="Oliveira Games API", version="1.0.0")
+app = FastAPI(title="Oliveira Games API", version="2.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.mount("/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
 
@@ -49,6 +55,9 @@ def startup():
     try:
         ensure_admin(db)
         if db.query(Product).count() == 0:
+            seed_products(db)
+        else:
+            # v2: re-run seed so existing products get the new taxonomy
             seed_products(db)
     finally:
         db.close()
@@ -85,6 +94,20 @@ def notify(db: Session, os_: ServiceOrder, ntype: str, text: str):
     return notif
 
 
+def record_history(db: Session, os_: ServiceOrder, from_status: str, to_status: str,
+                   note: str = "", created_by: str = ""):
+    db.add(OSHistory(os_id=os_.id, from_status=from_status or "", to_status=to_status,
+                     note=note or "", created_by=created_by or ""))
+    db.commit()
+
+
+def os_history_out(os_: ServiceOrder) -> list:
+    return [{"from_status": h.from_status, "to_status": h.to_status,
+             "status_label": OS_LABELS.get(h.to_status, h.to_status),
+             "note": h.note, "created_at": h.created_at.isoformat() if h.created_at else None}
+            for h in sorted(os_.history or [], key=lambda x: x.created_at or datetime.min)]
+
+
 def os_public(os_: ServiceOrder) -> dict:
     return {
         "protocol": os_.protocol, "device_type": os_.device_type, "brand": os_.brand,
@@ -94,14 +117,41 @@ def os_public(os_: ServiceOrder) -> dict:
         "created_at": os_.created_at.isoformat() if os_.created_at else None,
         "updated_at": os_.updated_at.isoformat() if os_.updated_at else None,
         "customer_name": os_.customer.name.split()[0] if os_.customer else "",
+        "timeline": OS_TIMELINE,
+        "history": os_history_out(os_),
     }
 
 
 def product_out(p: Product) -> dict:
     return {"id": p.id, "name": p.name, "slug": p.slug, "category": p.category,
+            "subcategory": p.subcategory or "", "category_id": p.category_id,
             "price": p.price, "old_price": p.old_price, "stock": p.stock, "status": p.status,
             "description": p.description, "specs": p.specs or {}, "warranty_months": p.warranty_months,
             "image_url": p.image_url, "featured": p.featured}
+
+
+def category_out(c: Category, children: list | None = None) -> dict:
+    return {"id": c.id, "name": c.name, "slug": c.slug, "parent_id": c.parent_id,
+            "children": children if children is not None else []}
+
+
+def nested_categories(db: Session) -> list:
+    cats = db.query(Category).order_by(Category.sort_order, Category.name).all()
+    by_parent: dict[int | None, list] = {}
+    for c in cats:
+        by_parent.setdefault(c.parent_id, []).append(c)
+    def build(parent_id):
+        return [category_out(c, build(c.id)) for c in by_parent.get(parent_id, [])]
+    return build(None)
+
+
+def resolve_category(db: Session, category: str) -> str:
+    """Accept a top-level slug, a legacy v1 value, or a subcategory slug."""
+    if not category:
+        return ""
+    if category in LEGACY_MAP:
+        return LEGACY_MAP[category][0]
+    return category
 
 
 # ---------- schemas ----------
@@ -110,9 +160,23 @@ class LoginIn(BaseModel):
     password: str
 
 
+class ChangePasswordIn(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=8)
+
+
+class CategoryIn(BaseModel):
+    name: str
+    slug: str | None = None
+    parent_id: int | None = None
+    sort_order: int = 0
+
+
 class ProductIn(BaseModel):
     name: str
     category: str
+    subcategory: str = ""
+    category_id: int | None = None
     price: float | None = None
     old_price: float | None = None
     stock: int = 1
@@ -155,7 +219,8 @@ class OSStatusIn(BaseModel):
     status: str
     diagnosis: str | None = None
     price_final: float | None = None
-    notes: str | None = None
+    notes: str | None = None  # internal comment (never shown publicly)
+    history_note: str | None = None
 
 
 class ReserveIn(BaseModel):
@@ -163,6 +228,29 @@ class ReserveIn(BaseModel):
     qty: int = 1
     customer_name: str = ""
     customer_phone: str = ""
+
+
+class SaleItemIn(BaseModel):
+    product_id: int
+    qty: int = 1
+    unit_price: float | None = None  # overrides catalog price (e.g. negotiated)
+
+
+class SaleIn(BaseModel):
+    channel: str = "fisica"  # fisica | online
+    items: list[SaleItemIn]
+    payment_method: str = "dinheiro"  # dinheiro | pix | cartao | mercado_pago
+    status: str = "pago"  # pendente | pago | cancelado | entregue
+    customer_name: str = ""
+    customer_phone: str = ""
+
+
+class SaleStatusIn(BaseModel):
+    status: str
+
+
+class OrderStatusIn(BaseModel):
+    status: str  # pendente | pago | reservado | cancelado
 
 
 class IntakeJson(BaseModel):
@@ -181,16 +269,24 @@ class IntakeJson(BaseModel):
 # ---------- public ----------
 @app.get("/api/health")
 def health():
-    return {"ok": True, "service": "oliveira-games", "evolution_configured": evo_configured(),
+    return {"ok": True, "service": "oliveira-games", "version": "2.0.0",
+            "evolution_configured": evo_configured(),
             "mercadopago_configured": bool(MP_ACCESS_TOKEN)}
 
 
+@app.get("/api/categories")
+def list_categories(db: Session = Depends(get_db)):
+    return nested_categories(db)
+
+
 @app.get("/api/products")
-def list_products(category: str = "", search: str = "", in_stock: bool = False,
-                  db: Session = Depends(get_db)):
+def list_products(category: str = "", subcategory: str = "", search: str = "",
+                  in_stock: bool = False, db: Session = Depends(get_db)):
     q = db.query(Product)
     if category:
-        q = q.filter(Product.category == category)
+        q = q.filter(Product.category == resolve_category(db, category))
+    if subcategory:
+        q = q.filter(Product.subcategory == subcategory)
     if search:
         q = q.filter(Product.name.ilike(f"%{search}%"))
     if in_stock:
@@ -297,6 +393,7 @@ def _create_os_from_intake(db: Session, data: dict, photos: list[str], created_b
     db.add(os_)
     db.commit()
     db.refresh(os_)
+    record_history(db, os_, "", "recebido", "OS aberta", created_by)
     notify(db, os_, "os_aberta", os_created_message(customer.name.split()[0], protocol, SITE_URL))
     return os_
 
@@ -322,8 +419,6 @@ async def intake_multipart(
     _check_agent_key(request)
     if len(photos) > 5:
         raise HTTPException(400, "Máximo de 5 fotos por OS")
-    # protocol is needed for the folder; reserve it first via a temp create is complex,
-    # so save photos after OS creation using the generated protocol.
     data = {"customer_name": customer_name, "customer_phone": customer_phone,
             "customer_email": customer_email, "device_type": device_type, "brand": brand,
             "model": model, "serial_imei": serial_imei, "problem": problem,
@@ -336,7 +431,7 @@ async def intake_multipart(
         if not photo.filename:
             continue
         ext = Path(photo.filename).suffix.lower() or ".jpg"
-        if ext not in {".jpg", ".jpeg", ".png", ".webp"}:
+        if ext not in PHOTO_EXTS:
             continue
         dest = folder / f"foto-{i+1}{ext}"
         with dest.open("wb") as f:
@@ -349,7 +444,7 @@ async def intake_multipart(
             "photos": saved, "lookup_url": f"{SITE_URL}/acompanhar?protocolo={os_.protocol}"}
 
 
-# ---------- admin ----------
+# ---------- admin: auth ----------
 @app.post("/api/admin/login")
 def login(body: LoginIn, db: Session = Depends(get_db)):
     user = db.query(AdminUser).filter(AdminUser.email == body.email).first()
@@ -358,16 +453,100 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
     return {"token": create_token(user.email), "email": user.email, "name": user.name}
 
 
+@app.post("/api/admin/change-password")
+def change_password(body: ChangePasswordIn, admin: AdminUser = Depends(get_current_admin),
+                    db: Session = Depends(get_db)):
+    if not verify_password(body.current_password, admin.password_hash):
+        raise HTTPException(401, "Senha atual incorreta")
+    admin.password_hash = hash_password(body.new_password)
+    db.commit()
+    return {"ok": True, "message": "Senha alterada. Use a nova senha no próximo login."}
+
+
 @app.get("/api/admin/stats")
 def stats(admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    today = datetime.now(timezone.utc).date()
+    month_start = today.replace(day=1)
+    sales_today = db.query(func.coalesce(func.sum(Sale.total), 0)).filter(
+        Sale.status.in_(["pago", "entregue"]),
+        func.date(Sale.created_at) == today.isoformat()).scalar() or 0
+    sales_month = db.query(func.coalesce(func.sum(Sale.total), 0)).filter(
+        Sale.status.in_(["pago", "entregue"]),
+        func.date(Sale.created_at) >= month_start.isoformat()).scalar() or 0
+    os_by_status = {row[0]: row[1] for row in
+                    db.query(ServiceOrder.status, func.count()).group_by(ServiceOrder.status).all()}
+    low_stock = [{"id": p.id, "name": p.name, "stock": p.stock, "status": p.status}
+                 for p in db.query(Product).filter(
+                     (Product.stock <= 1) | (Product.status == "out_of_stock"))
+                 .order_by(Product.name).all()]
     return {"products": db.query(Product).count(),
             "customers": db.query(Customer).count(),
             "os_total": db.query(ServiceOrder).count(),
-            "os_pronto": db.query(ServiceOrder).filter(ServiceOrder.status == "pronto").count(),
-            "os_abertas": db.query(ServiceOrder).filter(
-                ServiceOrder.status.in_(["recebido", "em_analise", "aguardando_peca", "em_reparo"])).count()}
+            "os_pronto": os_by_status.get("pronto", 0),
+            "os_abertas": sum(os_by_status.get(s, 0) for s in
+                              ["recebido", "em_analise", "aguardando_peca", "em_reparo"]),
+            "os_by_status": os_by_status,
+            "sales_today": float(sales_today), "sales_month": float(sales_month),
+            "low_stock": low_stock}
 
 
+# ---------- admin: categories ----------
+@app.get("/api/admin/categories")
+def admin_categories(admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    return nested_categories(db)
+
+
+@app.post("/api/admin/categories", status_code=201)
+def admin_create_category(body: CategoryIn, admin: AdminUser = Depends(get_current_admin),
+                          db: Session = Depends(get_db)):
+    slug = body.slug or slugify(body.name)
+    if db.query(Category).filter(Category.slug == slug).first():
+        raise HTTPException(400, "Já existe uma categoria com esse slug")
+    if body.parent_id:
+        parent = db.query(Category).filter(Category.id == body.parent_id).first()
+        if not parent:
+            raise HTTPException(404, "Categoria pai não encontrada")
+        if parent.parent_id is not None:
+            raise HTTPException(400, "Subcategoria não pode ter subcategoria")
+    c = Category(name=body.name, slug=slug, parent_id=body.parent_id, sort_order=body.sort_order)
+    db.add(c)
+    db.commit()
+    db.refresh(c)
+    return category_out(c)
+
+
+@app.put("/api/admin/categories/{cid}")
+def admin_update_category(cid: int, body: CategoryIn, admin: AdminUser = Depends(get_current_admin),
+                          db: Session = Depends(get_db)):
+    c = db.query(Category).filter(Category.id == cid).first()
+    if not c:
+        raise HTTPException(404, "Categoria não encontrada")
+    c.name = body.name
+    if body.slug:
+        c.slug = body.slug
+    c.sort_order = body.sort_order
+    db.commit()
+    db.refresh(c)
+    return category_out(c)
+
+
+@app.delete("/api/admin/categories/{cid}")
+def admin_delete_category(cid: int, admin: AdminUser = Depends(get_current_admin),
+                          db: Session = Depends(get_db)):
+    c = db.query(Category).filter(Category.id == cid).first()
+    if not c:
+        raise HTTPException(404, "Categoria não encontrada")
+    if db.query(Category).filter(Category.parent_id == cid).count():
+        raise HTTPException(400, "Categoria tem subcategorias — exclua-as primeiro")
+    if db.query(Product).filter((Product.category_id == cid) |
+                                (Product.subcategory == c.slug)).count():
+        raise HTTPException(400, "Categoria tem produtos — mova-os primeiro")
+    db.delete(c)
+    db.commit()
+    return {"ok": True}
+
+
+# ---------- admin: products ----------
 @app.get("/api/admin/products")
 def admin_products(admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
     return [product_out(p) for p in db.query(Product).order_by(Product.name).all()]
@@ -379,7 +558,15 @@ def admin_create_product(body: ProductIn, admin: AdminUser = Depends(get_current
     slug = slugify(body.name)
     if db.query(Product).filter(Product.slug == slug).first():
         raise HTTPException(400, "Já existe um produto com esse nome")
-    p = Product(**body.model_dump(), slug=slug)
+    data = body.model_dump()
+    if data.get("subcategory"):
+        cat = db.query(Category).filter(Category.slug == data["subcategory"]).first()
+        if cat:
+            data["category_id"] = cat.id
+            parent = db.query(Category).filter(Category.id == cat.parent_id).first()
+            if parent:
+                data["category"] = parent.slug
+    p = Product(**data, slug=slug)
     db.add(p)
     db.commit()
     db.refresh(p)
@@ -392,7 +579,15 @@ def admin_update_product(pid: int, body: ProductIn, admin: AdminUser = Depends(g
     p = db.query(Product).filter(Product.id == pid).first()
     if not p:
         raise HTTPException(404, "Produto não encontrado")
-    for k, v in body.model_dump().items():
+    data = body.model_dump()
+    if data.get("subcategory"):
+        cat = db.query(Category).filter(Category.slug == data["subcategory"]).first()
+        if cat:
+            data["category_id"] = cat.id
+            parent = db.query(Category).filter(Category.id == cat.parent_id).first()
+            if parent:
+                data["category"] = parent.slug
+    for k, v in data.items():
         setattr(p, k, v)
     db.commit()
     db.refresh(p)
@@ -410,6 +605,61 @@ def admin_delete_product(pid: int, admin: AdminUser = Depends(get_current_admin)
     return {"ok": True}
 
 
+def _save_product_photo(pid: int, photo: UploadFile) -> str:
+    if not (photo.content_type or "").startswith("image/"):
+        raise HTTPException(400, "O arquivo precisa ser uma imagem (JPG, PNG ou WebP)")
+    ext = Path(photo.filename or "").suffix.lower()
+    if ext not in PHOTO_EXTS:
+        ext = ".jpg"
+    data = photo.file.read(MAX_PHOTO_BYTES + 1)
+    if len(data) > MAX_PHOTO_BYTES:
+        raise HTTPException(400, "Foto maior que 5 MB")
+    if len(data) == 0:
+        raise HTTPException(400, "Arquivo vazio")
+    fname = f"{pid}-{uuid.uuid4().hex[:8]}{ext}"
+    dest = PRODUCT_PHOTOS_DIR / fname
+    dest.write_bytes(data)
+    return f"/uploads/products/{fname}"
+
+
+@app.post("/api/admin/products/{pid}/photo")
+def admin_upload_product_photo(pid: int, photo: UploadFile = File(...),
+                               admin: AdminUser = Depends(get_current_admin),
+                               db: Session = Depends(get_db)):
+    p = db.query(Product).filter(Product.id == pid).first()
+    if not p:
+        raise HTTPException(404, "Produto não encontrado")
+    old = p.image_url or ""
+    p.image_url = _save_product_photo(pid, photo)
+    db.commit()
+    # remove previous local file
+    if old.startswith("/uploads/products/"):
+        try:
+            (UPLOADS_DIR / old[len("/uploads/"):]).unlink(missing_ok=True)
+        except OSError:
+            pass
+    db.refresh(p)
+    return product_out(p)
+
+
+@app.delete("/api/admin/products/{pid}/photo")
+def admin_delete_product_photo(pid: int, admin: AdminUser = Depends(get_current_admin),
+                               db: Session = Depends(get_db)):
+    p = db.query(Product).filter(Product.id == pid).first()
+    if not p:
+        raise HTTPException(404, "Produto não encontrado")
+    if p.image_url.startswith("/uploads/products/"):
+        try:
+            (UPLOADS_DIR / p.image_url[len("/uploads/"):]).unlink(missing_ok=True)
+        except OSError:
+            pass
+    p.image_url = ""
+    db.commit()
+    db.refresh(p)
+    return product_out(p)
+
+
+# ---------- admin: customers ----------
 @app.get("/api/admin/customers")
 def admin_customers(admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
     return [{"id": c.id, "name": c.name, "phone": c.phone, "email": c.email, "address": c.address}
@@ -427,20 +677,166 @@ def admin_create_customer(body: CustomerIn, admin: AdminUser = Depends(get_curre
     return {"id": c.id, "name": c.name, "phone": c.phone}
 
 
-@app.get("/api/admin/os")
-def admin_os_list(status: str = "", db: Session = Depends(get_db),
-                  admin: AdminUser = Depends(get_current_admin)):
-    q = db.query(ServiceOrder)
+# ---------- admin: sales ----------
+def sale_out(s: Sale) -> dict:
+    return {"kind": "sale", "id": s.id, "channel": s.channel, "items": s.items or [],
+            "total": s.total, "payment_method": s.payment_method, "status": s.status,
+            "customer_name": s.customer_name, "customer_phone": s.customer_phone,
+            "order_id": s.order_id,
+            "created_at": s.created_at.isoformat() if s.created_at else None}
+
+
+def order_out(o: Order) -> dict:
+    return {"kind": "order", "id": o.id, "channel": "online",
+            "items": [{"product_id": o.product_id,
+                       "name": o.product.name if o.product else "",
+                       "qty": o.qty, "unit_price": (o.total / o.qty) if o.qty else o.total}],
+            "total": o.total, "payment_method": o.payment_method, "status": o.status,
+            "customer_name": o.customer_name, "customer_phone": o.customer_phone,
+            "order_id": o.id,
+            "created_at": o.created_at.isoformat() if o.created_at else None}
+
+
+@app.get("/api/admin/sales")
+def admin_sales(channel: str = "", status: str = "", date_from: str = "", date_to: str = "",
+                admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    """Unified sales list: counter sales (Sale) + online orders (Order).
+
+    Online orders appear as channel=online so the store manages physical and
+    online sales in one place. Filter by channel/status/date (YYYY-MM-DD).
+    """
+    q = db.query(Sale)
+    if channel and channel != "online":
+        q = q.filter(Sale.channel == channel)
     if status:
-        q = q.filter(ServiceOrder.status == status)
+        q = q.filter(Sale.status == status)
+    if date_from:
+        q = q.filter(func.date(Sale.created_at) >= date_from)
+    if date_to:
+        q = q.filter(func.date(Sale.created_at) <= date_to)
+    sales = [sale_out(s) for s in q.order_by(Sale.created_at.desc()).all()]
+
+    orders = []
+    if channel in ("", "online"):
+        oq = db.query(Order)
+        if status:
+            oq = oq.filter(Order.status == status)
+        if date_from:
+            oq = oq.filter(func.date(Order.created_at) >= date_from)
+        if date_to:
+            oq = oq.filter(func.date(Order.created_at) <= date_to)
+        orders = [order_out(o) for o in oq.order_by(Order.created_at.desc()).all()]
+    merged = sales + orders
+    merged.sort(key=lambda x: x["created_at"] or "", reverse=True)
+    return merged
+
+
+@app.post("/api/admin/sales", status_code=201)
+def admin_create_sale(body: SaleIn, admin: AdminUser = Depends(get_current_admin),
+                      db: Session = Depends(get_db)):
+    if body.channel not in ("fisica", "online"):
+        raise HTTPException(400, "channel deve ser fisica ou online")
+    if not body.items:
+        raise HTTPException(400, "Informe ao menos um item")
+    items, total = [], 0.0
+    for it in body.items:
+        p = db.query(Product).filter(Product.id == it.product_id).first()
+        if not p:
+            raise HTTPException(404, f"Produto {it.product_id} não encontrado")
+        if it.qty < 1:
+            raise HTTPException(400, "Quantidade mínima é 1")
+        unit = it.unit_price if it.unit_price is not None else p.price
+        if unit is None:
+            raise HTTPException(400, f"Produto '{p.name}' está com preço sob consulta — informe unit_price")
+        items.append({"product_id": p.id, "name": p.name, "qty": it.qty, "unit_price": unit})
+        total += unit * it.qty
+        p.stock = max(0, (p.stock or 0) - it.qty)
+    sale = Sale(channel=body.channel, items=items, total=round(total, 2),
+                payment_method=body.payment_method, status=body.status,
+                customer_name=body.customer_name, customer_phone=digits(body.customer_phone))
+    db.add(sale)
+    db.commit()
+    db.refresh(sale)
+    return sale_out(sale)
+
+
+@app.patch("/api/admin/sales/{sid}")
+def admin_update_sale(sid: int, body: SaleStatusIn, admin: AdminUser = Depends(get_current_admin),
+                      db: Session = Depends(get_db)):
+    s = db.query(Sale).filter(Sale.id == sid).first()
+    if not s:
+        raise HTTPException(404, "Venda não encontrada")
+    if body.status not in ("pendente", "pago", "cancelado", "entregue"):
+        raise HTTPException(400, "Status inválido")
+    s.status = body.status
+    db.commit()
+    db.refresh(s)
+    return sale_out(s)
+
+
+@app.patch("/api/admin/orders/{oid}")
+def admin_update_order(oid: int, body: OrderStatusIn, admin: AdminUser = Depends(get_current_admin),
+                       db: Session = Depends(get_db)):
+    """Confirm/cancel an online order. Confirming payment mirrors it as a
+    Sale (channel online) so it counts in the sales totals."""
+    o = db.query(Order).filter(Order.id == oid).first()
+    if not o:
+        raise HTTPException(404, "Pedido não encontrado")
+    if body.status not in ("pendente", "pago", "reservado", "cancelado"):
+        raise HTTPException(400, "Status inválido")
+    o.status = body.status
+    db.commit()
+    if body.status == "pago" and not db.query(Sale).filter(Sale.order_id == o.id).first():
+        sale = Sale(channel="online",
+                    items=[{"product_id": o.product_id, "name": o.product.name if o.product else "",
+                            "qty": o.qty, "unit_price": (o.total / o.qty) if o.qty else o.total}],
+                    total=o.total, payment_method=o.payment_method, status="pago",
+                    customer_name=o.customer_name, customer_phone=o.customer_phone, order_id=o.id)
+        db.add(sale)
+        db.commit()
+        db.refresh(sale)
+        return {"order": order_out(o), "sale": sale_out(sale)}
+    db.refresh(o)
+    return {"order": order_out(o)}
+
+
+# ---------- admin: service orders ----------
+@app.get("/api/admin/os")
+def admin_os_list(status: str = "", q: str = "", db: Session = Depends(get_db),
+                  admin: AdminUser = Depends(get_current_admin)):
+    query = db.query(ServiceOrder)
+    if status:
+        query = query.filter(ServiceOrder.status == status)
+    if q:
+        like = f"%{q.strip()}%"
+        query = query.join(Customer).filter(
+            (ServiceOrder.protocol.ilike(like)) | (Customer.name.ilike(like)) |
+            (Customer.phone.ilike(like)) | (ServiceOrder.model.ilike(like)) |
+            (ServiceOrder.brand.ilike(like)))
     out = []
-    for o in q.order_by(ServiceOrder.created_at.desc()).all():
+    for o in query.order_by(ServiceOrder.created_at.desc()).all():
         d = os_public(o)
-        d.update({"id": o.id, "customer": {"name": o.customer.name, "phone": o.customer.phone},
+        d.update({"id": o.id, "customer": {"name": o.customer.name, "phone": o.customer.phone,
+                                           "email": o.customer.email},
                   "diagnosis": o.diagnosis, "photos": o.photos or [], "created_by": o.created_by,
                   "notes": o.notes, "serial_imei": o.serial_imei})
         out.append(d)
     return out
+
+
+@app.get("/api/admin/os/{oid}")
+def admin_os_detail(oid: int, admin: AdminUser = Depends(get_current_admin),
+                    db: Session = Depends(get_db)):
+    o = db.query(ServiceOrder).filter(ServiceOrder.id == oid).first()
+    if not o:
+        raise HTTPException(404, "OS não encontrada")
+    d = os_public(o)
+    d.update({"id": o.id, "customer": {"id": o.customer.id, "name": o.customer.name,
+                                       "phone": o.customer.phone, "email": o.customer.email,
+                                       "address": o.customer.address},
+              "diagnosis": o.diagnosis, "photos": o.photos or [], "created_by": o.created_by,
+              "notes": o.notes, "serial_imei": o.serial_imei})
+    return d
 
 
 @app.post("/api/admin/os", status_code=201)
@@ -469,6 +865,7 @@ def admin_create_os(body: OSIn, admin: AdminUser = Depends(get_current_admin),
     db.add(os_)
     db.commit()
     db.refresh(os_)
+    record_history(db, os_, "", body.status, "OS aberta", admin.email)
     notify(db, os_, "os_aberta", os_created_message(customer.name.split()[0], protocol, SITE_URL))
     return {"protocol": protocol, "os_id": os_.id, "status": os_.status}
 
@@ -480,7 +877,11 @@ def admin_update_os(oid: int, body: OSStatusIn, admin: AdminUser = Depends(get_c
     if not os_:
         raise HTTPException(404, "OS não encontrada")
     was_pronto = os_.status == "pronto"
-    os_.status = body.status
+    old_status = os_.status
+    if body.status != old_status:
+        os_.status = body.status
+        record_history(db, os_, old_status, body.status,
+                       body.history_note or "", admin.email)
     if body.diagnosis is not None:
         os_.diagnosis = body.diagnosis
     if body.price_final is not None:
@@ -502,9 +903,10 @@ def admin_os_ready(oid: int, admin: AdminUser = Depends(get_current_admin),
     if not os_:
         raise HTTPException(404, "OS não encontrada")
     was_pronto = os_.status == "pronto"
-    os_.status = "pronto"
-    db.commit()
     if not was_pronto:
+        record_history(db, os_, os_.status, "pronto", "Aparelho pronto para retirada", admin.email)
+        os_.status = "pronto"
+        db.commit()
         notify(db, os_, "os_pronta",
                os_ready_message(os_.customer.name.split()[0], os_.protocol, os_.model or os_.device_type, SITE_URL))
     db.refresh(os_)

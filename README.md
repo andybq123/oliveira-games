@@ -3,7 +3,7 @@
 Loja de games e assistência técnica em Brusque/SC — site novo, moderno, pronto
 para o domínio **oliveiragames.com.br**.
 
-Loja de família desde 2012. Venda de consoles, jogos, PCs gamer e celulares
+Loja em Brusque/SC desde 2012. Venda de consoles, jogos, PCs gamer e celulares
 novos e seminovos, com assistência técnica própria (celular, console e
 computador) e orçamento imediato.
 
@@ -12,29 +12,33 @@ computador) e orçamento imediato.
 - **Instagram:** [@oliveirabqx](https://www.instagram.com/oliveirabqx/)
 - **Horário:** seg–sex 08–18h · sáb 08–15h · dom e feriados fechado
 
-## O que o sistema faz
+## O que o sistema faz (v2)
 
 | Área | Recurso |
 |---|---|
-| **Loja** | Catálogo com filtros por categoria, busca, preço ou "Consultar", selo de estoque, garantia |
+| **Landing page pública** | Logo oficial, hero, catálogo por categoria/subcategoria, busca, selo de estoque, garantia |
+| **Taxonomia** | Games > Jogos, Acessórios, Controles, Consoles · Celulares > Novos, Seminovos, Carregadores · PC Gamer > Computadores, Acessórios · Áudio > Caixas de som, Fones, Outros — gerenciável no admin |
+| **Acompanhar OS** | Cartão em destaque na landing page (“Acompanhe seu reparo”) com campo de protocolo + botão fixo no topo; página `/acompanhar` com linha do tempo do reparo, sem expor telefone |
 | **Venda online** | Comprar com **Mercado Pago** (checkout) ou **reservar pelo WhatsApp** (gera link `wa.me`) |
-| **Assistência** | Abertura de OS com **protocolo** `OG-AAAA-NNNN` (ex.: `OG-2026-0001`), sequencial e único |
-| **Acompanhar OS** | Página pública `/acompanhar` — cliente consulta o status pelo protocolo, sem expor telefone |
+| **Vendas (admin)** | Venda no balcão (produtos, quantidade, total automático, pagamento dinheiro/pix/cartão/MP) + pedidos online na mesma lista, com confirmação/cancelamento |
+| **Assistência (admin)** | OS com busca (protocolo/cliente/telefone/aparelho), filtro por status, detalhe com histórico, diagnóstico, valores, observações internas e fotos; “pronto” dispara o aviso no WhatsApp |
+| **Produtos (admin)** | Criar/editar/excluir, com **foto** (upload JPG/PNG/WebP até 5 MB ou URL externa) |
 | **Agente Muse** | Conta separada do Muse no celular da loja: recebe foto + dados + problema e cria a OS via API (`/api/agent/intake`) — ver `docs/agent-muse.md` |
 | **WhatsApp automático** | Evolution API avisa o cliente na abertura da OS e quando fica **pronto para retirada** — ver `docs/evolution-api.md` |
-| **Admin** | Login JWT, dashboard, produtos (CRUD) e OS (troca de status; "pronto" dispara o aviso) |
+| **Admin** | Login JWT (e-mail/senha), dashboard com vendas do dia/mês, OS por status e estoque baixo; troca de senha em `/admin` → Conta |
 
 ## Arquitetura
 
 ```
 oliveira-games/
 ├── backend/        FastAPI + SQLAlchemy + SQLite (DATABASE_URL, Postgres-ready)
-│   └── app/        main.py (API), models.py, auth.py, evolution.py, seed.py
+│   └── app/        main.py (API), models.py (Category, Product, Sale, OSHistory...),
+│                   auth.py, evolution.py, seed.py (37 produtos + taxonomia)
 ├── frontend/       React + Vite + TypeScript (SPA)
 ├── docker-compose.yml   api + web (nginx) + caddy (HTTPS automático)
 ├── Caddyfile       oliveiragames.com.br
 ├── docs/           agent-muse.md, evolution-api.md
-└── uploads/        fotos das OS (gitignored)
+└── uploads/        fotos das OS e dos produtos (gitignored)
 ```
 
 Sem serviços pagos obrigatórios para rodar: SQLite, Mercado Pago e Evolution
@@ -67,7 +71,13 @@ npm install
 npm run dev   # http://localhost:5173 (proxy /api → :8000)
 ```
 
-Admin inicial: `ADMIN_EMAIL` / `ADMIN_PASSWORD` do `.env` (troque a senha!).
+## Primeiro acesso (admin)
+
+O admin inicial é criado automaticamente na primeira subida a partir de
+`ADMIN_EMAIL` / `ADMIN_PASSWORD` do `.env` (padrão: `admin@oliveiragames.com.br`).
+**Troque a senha no primeiro acesso:** entre em `/admin` → aba **Conta** →
+“Alterar senha”, ou use `POST /api/admin/change-password` com o token JWT.
+Nunca deixe a senha padrão em produção.
 
 ## Deploy na VPS (Ubuntu)
 
@@ -96,9 +106,11 @@ Atualizar depois: `git pull && docker compose up -d --build`.
 cd backend
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m pytest test_api.py -v
-# 7 testes: health, produtos (lista/filtro/slug), login + fluxo OS,
-# protocolo único, pronto → notificação, intake do agente, reserva WhatsApp,
-# Mercado Pago sem token → 503
+# Testes v1 + v2: health, produtos (lista/filtro/slug), categorias aninhadas
+# e filtro por subcategoria, login + fluxo OS, protocolo único, pronto →
+# notificação, histórico da OS, intake do agente, reserva WhatsApp,
+# Mercado Pago sem token → 503, upload/exclusão de foto, venda no balcão,
+# pedido online na lista de vendas, troca de senha
 ```
 
 ## Variáveis de ambiente (`.env`)
@@ -121,14 +133,20 @@ Ver `.env.example`. Resumo:
 - **Evolution API:** URL + chave + instância conectada ao WhatsApp da loja — sem ela, as notificações ficam `pending` no banco e nada quebra.
 - **Agente Muse:** `AGENT_API_KEY` — gerar uma chave longa e colocar na conta do Muse do celular da loja (ver `docs/agent-muse.md`).
 
-## Status das APIs
+## Status das APIs (v2)
 
 | Endpoint | Descrição |
 |---|---|
 | `GET /api/health` | Saúde + o que está configurado |
-| `GET /api/products`, `GET /api/products/{slug}` | Catálogo público |
+| `GET /api/categories` | Categorias aninhadas (com subcategorias) |
+| `GET /api/products`, `GET /api/products/{slug}` | Catálogo público (filtros `category`, `subcategory`, `search`, `in_stock`) |
 | `POST /api/orders/reserve-whatsapp` | Reserva → link `wa.me` |
 | `POST /api/orders/mercadopago` | Preferência Mercado Pago |
-| `GET /api/os/lookup?protocolo=OG-...` | Status público da OS |
+| `GET /api/os/lookup?protocolo=OG-...` | Status público da OS + histórico |
 | `POST /api/agent/intake`, `/api/agent/intake-json` | Intake do agente Muse (`X-Agent-Key`) |
-| `POST /api/admin/login` + `/api/admin/*` | Painel da loja (JWT) |
+| `POST /api/admin/login`, `POST /api/admin/change-password` | Auth do painel (JWT) |
+| `GET/POST/PUT/DELETE /api/admin/categories` | Taxonomia |
+| `GET/POST/PUT/DELETE /api/admin/products`, `POST/DELETE .../photo` | Produtos + foto |
+| `GET /api/admin/sales`, `POST /api/admin/sales`, `PATCH /api/admin/sales/{id}`, `PATCH /api/admin/orders/{id}` | Vendas balcão + online |
+| `GET /api/admin/os`, `GET /api/admin/os/{id}`, `POST /api/admin/os`, `PATCH /api/admin/os/{id}`, `POST /api/admin/os/{id}/ready` | Assistência completa |
+| `GET /api/admin/stats` | Resumo: vendas dia/mês, OS por status, estoque baixo |
