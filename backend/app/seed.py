@@ -8,7 +8,7 @@ v2 taxonomy:
   Áudio > Caixas de som, Fones, Outros
 """
 from .database import SessionLocal, engine, Base
-from .models import Category, Product, TacDevice
+from .models import Category, Product, Service, TacDevice
 
 # O seed TAC mora em backend/data/tac_seed.csv no repo. No Docker, o volume
 # ./data:/app/backend/data esconde esse arquivo — o Dockerfile também o copia
@@ -119,6 +119,39 @@ def seed_categories(db) -> dict:
     return by_slug
 
 
+# (nome, tipo de aparelho, preço de exemplo em R$)
+# Preços de exemplo — editáveis no admin (tabela de serviços). Não são preços
+# de tabela oficial; a loja ajusta conforme o mercado.
+SERVICES = [
+    ("Troca de bateria", "celular", 149.90),
+    ("Troca de conector de carga", "celular", 129.90),
+    ("Troca de tela", "celular", 349.90),
+    ("Troca de alto-falante", "celular", 99.90),
+    ("Atualização / software", "celular", 59.90),
+    ("Limpeza interna + troca de pasta térmica", "console", 199.90),
+    ("Troca de leitor de disco", "console", 299.90),
+    ("Troca de controle (reparo)", "console", 149.90),
+    ("Troca de HD/SSD", "console", 249.90),
+    ("Formatação + backup", "computador", 149.90),
+    ("Troca de SSD", "computador", 199.90),
+    ("Troca de memória RAM", "computador", 99.90),
+    ("Limpeza interna", "computador", 119.90),
+    ("Troca de fonte", "computador", 179.90),
+]
+
+
+def seed_services(db=None):
+    """Cria a tabela de serviços fixos (v4) se estiver vazia."""
+    db = db or SessionLocal()
+    if db.query(Service).count() > 0:
+        return 0
+    for name, device_type, price in SERVICES:
+        db.add(Service(name=name, device_type=device_type, price=price, active=True))
+    db.commit()
+    print(f"seed_services: {len(SERVICES)} serviços fixos criados")
+    return len(SERVICES)
+
+
 def seed_tac(db=None):
     """Carrega o seed TAC (backend/data/tac_seed.csv, ~4,8 mil TACs reais)
     quando a tabela tac_devices está vazia. A base completa (~290 mil)
@@ -173,6 +206,7 @@ def seed(db=None):
             p.category_id = cats[sub].id if sub in cats else cats[cat].id
     db.commit()
     print(f"seed: {created} produtos criados ({len(PRODUCTS)} no catálogo)")
+    seed_services(db)
     seed_tac(db)
     return created
 

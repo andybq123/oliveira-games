@@ -25,13 +25,16 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from .auth import create_token, ensure_admin, get_current_admin, hash_password, verify_password
+from .cpf import clean_cpf, format_cpf, is_valid_cpf
 from .database import Base, SessionLocal, engine, get_db
 from .evolution import configured as evo_configured, os_created_message, os_ready_message, send_text
 from .fourzerotwo import configured as fzt_configured
 from .imei import ImeiError, MANUAL_FILL_MESSAGE, TacNotFound, decode_imei, lookup_local
-from .models import (AdminUser, BudgetRequest, Category, Customer, Notification, Order, OS_LABELS,
-                     OS_TIMELINE, OSHistory, Product, ProductStatus, Sale, ServiceOrder, TacDevice)
-from .seed import LEGACY_MAP, seed as seed_products, slugify
+from .models import (AdminUser, BudgetRequest, CashEntry, Category, Customer, Notification,
+                     Order, OS_LABELS, OSPartItem, OSServiceItem, OS_TIMELINE, OSHistory,
+                     PrinterSettings, Product, ProductStatus, Sale, Service, ServiceOrder,
+                     TacDevice)
+from .seed import LEGACY_MAP, seed as seed_products, seed_services, slugify
 
 log = logging.getLogger("oliveira")
 logging.basicConfig(level=logging.INFO)
@@ -47,7 +50,7 @@ PRODUCT_PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
 MAX_PHOTO_BYTES = 5 * 1024 * 1024
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
-app = FastAPI(title="Oliveira Games API", version="3.0.0")
+app = FastAPI(title="Oliveira Games API", version="4.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.mount("/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
 
@@ -58,6 +61,7 @@ Base.metadata.create_all(bind=engine)
 def startup():
     db = SessionLocal()
     try:
+        _migrate_v4(db)
         ensure_admin(db)
         if db.query(Product).count() == 0:
             seed_products(db)
@@ -66,6 +70,30 @@ def startup():
             seed_products(db)
     finally:
         db.close()
+
+
+def _migrate_v4(db: Session):
+    """Migração leve para bancos SQLite já existentes (v3 -> v4).
+
+    create_all cria as tabelas novas, mas não adiciona colunas a tabelas que
+    já existem. Adiciona as colunas da OS completa quando faltam.
+    """
+    from sqlalchemy import text
+    cols = {row[1] for row in db.execute(text("PRAGMA table_info(service_orders)")).fetchall()}
+    new_cols = {
+        "technician": "VARCHAR(255) DEFAULT ''",
+        "checklist": "JSON DEFAULT '{}'",
+        "labor_price": "FLOAT DEFAULT 0",
+        "discount": "FLOAT DEFAULT 0",
+        "warranty_days": "INTEGER DEFAULT 90",
+        "paid": "BOOLEAN DEFAULT 0",
+        "payment_method": "VARCHAR(40) DEFAULT ''",
+    }
+    for name, ddl in new_cols.items():
+        if name not in cols:
+            db.execute(text(f"ALTER TABLE service_orders ADD COLUMN {name} {ddl}"))
+            log.info("migração v4: coluna service_orders.%s criada", name)
+    db.commit()
 
 
 # ---------- helpers ----------
@@ -125,6 +153,104 @@ def os_public(os_: ServiceOrder) -> dict:
         "timeline": OS_TIMELINE,
         "history": os_history_out(os_),
     }
+
+
+def compute_os_total(db: Session, os_: ServiceOrder) -> float:
+    """Total da OS: serviços + peças + mão de obra − desconto (nunca negativo)."""
+    services = sum((it.price or 0) for it in
+                   db.query(OSServiceItem).filter(OSServiceItem.os_id == os_.id).all())
+    parts = sum((it.unit_price or 0) * (it.qty or 0) for it in
+                db.query(OSPartItem).filter(OSPartItem.os_id == os_.id).all())
+    return max(0.0, round(services + parts + (os_.labor_price or 0) - (os_.discount or 0), 2))
+
+
+def refresh_os_total(db: Session, os_: ServiceOrder):
+    os_.price_final = compute_os_total(db, os_)
+    db.commit()
+
+
+def os_service_items_out(db: Session, os_: ServiceOrder) -> list:
+    return [{"id": it.id, "service_id": it.service_id, "name": it.name, "price": it.price}
+            for it in db.query(OSServiceItem).filter(OSServiceItem.os_id == os_.id)
+            .order_by(OSServiceItem.id).all()]
+
+
+def os_part_items_out(db: Session, os_: ServiceOrder) -> list:
+    return [{"id": it.id, "product_id": it.product_id, "name": it.name,
+             "qty": it.qty, "unit_price": it.unit_price,
+             "total": round((it.unit_price or 0) * (it.qty or 0), 2)}
+            for it in db.query(OSPartItem).filter(OSPartItem.os_id == os_.id)
+            .order_by(OSPartItem.id).all()]
+
+
+def customer_out(c: Customer) -> dict:
+    return {"id": c.id, "name": c.name, "phone": c.phone, "whatsapp": c.whatsapp or "",
+            "email": c.email, "cpf": format_cpf(c.cpf), "address": c.address}
+
+
+def ensure_cash_os(db: Session, os_: ServiceOrder):
+    """Gera o lançamento de receita no caixa quando a OS está entregue E paga.
+    Idempotente: não duplica se já existir um lançamento para essa OS."""
+    if os_.status != "entregue" or not os_.paid:
+        return None
+    if db.query(CashEntry).filter(CashEntry.origin == "os",
+                                  CashEntry.origin_id == os_.id).first():
+        return None
+    amount = os_.price_final if os_.price_final is not None else compute_os_total(db, os_)
+    entry = CashEntry(kind="entrada", origin="os", origin_id=os_.id,
+                      amount=round(amount or 0, 2),
+                      method=os_.payment_method or "dinheiro",
+                      description=f"OS {os_.protocol} — {os_.brand} {os_.model} "
+                                  f"({os_.device_type})")
+    db.add(entry)
+    db.commit()
+    db.refresh(entry)
+    return entry
+
+
+def ensure_cash_sale(db: Session, sale: Sale):
+    """Venda paga/entregue alimenta o caixa. Idempotente por venda."""
+    if sale.status not in ("pago", "entregue"):
+        return None
+    if db.query(CashEntry).filter(CashEntry.origin == "venda",
+                                  CashEntry.origin_id == sale.id).first():
+        return None
+    entry = CashEntry(kind="entrada", origin="venda", origin_id=sale.id,
+                      amount=round(sale.total or 0, 2), method=sale.payment_method or "dinheiro",
+                      description=f"Venda #{sale.id} — "
+                                  f"{'balcão' if sale.channel == 'fisica' else 'online'}")
+    db.add(entry)
+    db.commit()
+    db.refresh(entry)
+    return entry
+
+
+def decrement_parts_stock(db: Session, os_: ServiceOrder):
+    """Baixa de estoque das peças utilizadas (ao concluir/entregar a OS)."""
+    for it in db.query(OSPartItem).filter(OSPartItem.os_id == os_.id).all():
+        p = db.query(Product).filter(Product.id == it.product_id).first()
+        if p:
+            p.stock = max(0, (p.stock or 0) - (it.qty or 0))
+    db.commit()
+
+
+def get_printer_settings(db: Session) -> PrinterSettings:
+    ps = db.query(PrinterSettings).filter(PrinterSettings.id == 1).first()
+    if not ps:
+        ps = PrinterSettings(id=1)
+        db.add(ps)
+        db.commit()
+        db.refresh(ps)
+    return ps
+
+
+# Dados da loja para a impressão da OS (mesmos do frontend — api.ts STORE).
+STORE_NAME = "Oliveira Games e Telefonia"
+STORE_ADDRESS = "Travessa Guilherme Krieger Júnior, nº 20, sala 2 – Centro I, Brusque/SC"
+STORE_CEP = "CEP 88350-010"
+STORE_WHATSAPP = "(47) 99179-4545"
+STORE_EMAIL = "oliveirabqx1717@gmail.com"
+STORE_HOURS = "Seg–sex 08–18h · Sáb 08–15h · Dom e feriados fechado"
 
 
 def product_out(p: Product) -> dict:
@@ -202,11 +328,24 @@ class CustomerIn(BaseModel):
     address: str = ""
 
 
+class OSServiceIn(BaseModel):
+    service_id: int | None = None  # do catálogo; None = serviço avulso
+    name: str = ""  # obrigatório quando avulso
+    price: float | None = None  # None = usa o preço do catálogo
+
+
+class OSPartIn(BaseModel):
+    product_id: int
+    qty: int = 1
+    unit_price: float | None = None  # None = usa o preço do produto
+
+
 class OSIn(BaseModel):
     customer_id: int | None = None
     customer_name: str = ""
     customer_phone: str = ""
     customer_email: str = ""
+    customer_cpf: str = ""  # CPF do cliente (opcional, validado)
     device_type: str
     brand: str = ""
     model: str = ""
@@ -218,6 +357,13 @@ class OSIn(BaseModel):
     price_final: float | None = None
     created_by: str = "loja"
     notes: str = ""
+    technician: str = ""
+    checklist: dict = {}  # tela, traseira, botões, bateria, acessórios, observações
+    labor_price: float = 0
+    discount: float = 0
+    warranty_days: int = 90
+    services: list[OSServiceIn] = []  # serviços do catálogo (ou avulsos)
+    parts: list[OSPartIn] = []  # peças do estoque
 
 
 class OSStatusIn(BaseModel):
@@ -226,6 +372,45 @@ class OSStatusIn(BaseModel):
     price_final: float | None = None
     notes: str | None = None  # internal comment (never shown publicly)
     history_note: str | None = None
+    technician: str | None = None
+    checklist: dict | None = None
+    labor_price: float | None = None
+    discount: float | None = None
+    warranty_days: int | None = None
+    paid: bool | None = None
+    payment_method: str | None = None  # dinheiro | pix | cartao_debito | cartao_credito
+
+
+class ServiceIn(BaseModel):
+    name: str
+    device_type: str = "celular"  # celular | console | computador | outros
+    price: float = 0
+    active: bool = True
+
+
+class CashIn(BaseModel):
+    kind: str  # entrada | saida
+    amount: float
+    method: str = "dinheiro"  # dinheiro | pix | cartao_debito | cartao_credito | mercado_pago
+    description: str = ""
+
+
+class PrinterIn(BaseModel):
+    name: str = "Impressora térmica"
+    width_mm: int = 80
+    auto_print: bool = False
+    copies: int = 2
+    qz_host: str = "localhost"
+    qz_port: int = 8181
+
+
+class CustomerUpdateIn(BaseModel):
+    name: str | None = None
+    phone: str | None = None
+    whatsapp: str | None = None
+    email: str | None = None
+    cpf: str | None = None
+    address: str | None = None
 
 
 class ReserveIn(BaseModel):
@@ -288,7 +473,7 @@ class BudgetStatusIn(BaseModel):
 # ---------- public ----------
 @app.get("/api/health")
 def health(db: Session = Depends(get_db)):
-    return {"ok": True, "service": "oliveira-games", "version": "3.0.0",
+    return {"ok": True, "service": "oliveira-games", "version": "4.0.0",
             "evolution_configured": evo_configured(),
             "mercadopago_configured": bool(MP_ACCESS_TOKEN),
             "tac_devices": db.query(TacDevice).count(),
@@ -715,19 +900,50 @@ def admin_delete_product_photo(pid: int, admin: AdminUser = Depends(get_current_
 # ---------- admin: customers ----------
 @app.get("/api/admin/customers")
 def admin_customers(admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
-    return [{"id": c.id, "name": c.name, "phone": c.phone, "email": c.email, "address": c.address}
-            for c in db.query(Customer).order_by(Customer.name).all()]
+    return [customer_out(c) for c in db.query(Customer).order_by(Customer.name).all()]
+
+
+def _validate_cpf_or_400(cpf: str):
+    """CPF é opcional, mas quando informado precisa ser válido. Retorna só dígitos."""
+    d = clean_cpf(cpf)
+    if d and not is_valid_cpf(d):
+        raise HTTPException(400, "CPF inválido. Confira os 11 dígitos.")
+    return d
 
 
 @app.post("/api/admin/customers", status_code=201)
 def admin_create_customer(body: CustomerIn, admin: AdminUser = Depends(get_current_admin),
                           db: Session = Depends(get_db)):
     c = Customer(name=body.name, phone=digits(body.phone), whatsapp=digits(body.whatsapp or body.phone),
-                 email=body.email, cpf=body.cpf, address=body.address)
+                 email=body.email, cpf=_validate_cpf_or_400(body.cpf), address=body.address)
     db.add(c)
     db.commit()
     db.refresh(c)
-    return {"id": c.id, "name": c.name, "phone": c.phone}
+    return customer_out(c)
+
+
+@app.put("/api/admin/customers/{cid}")
+def admin_update_customer(cid: int, body: CustomerUpdateIn,
+                          admin: AdminUser = Depends(get_current_admin),
+                          db: Session = Depends(get_db)):
+    c = db.query(Customer).filter(Customer.id == cid).first()
+    if not c:
+        raise HTTPException(404, "Cliente não encontrado")
+    if body.name is not None:
+        c.name = body.name
+    if body.phone is not None:
+        c.phone = digits(body.phone)
+    if body.whatsapp is not None:
+        c.whatsapp = digits(body.whatsapp)
+    if body.email is not None:
+        c.email = body.email
+    if body.cpf is not None:
+        c.cpf = _validate_cpf_or_400(body.cpf)
+    if body.address is not None:
+        c.address = body.address
+    db.commit()
+    db.refresh(c)
+    return customer_out(c)
 
 
 # ---------- admin: sales ----------
@@ -810,6 +1026,7 @@ def admin_create_sale(body: SaleIn, admin: AdminUser = Depends(get_current_admin
     db.add(sale)
     db.commit()
     db.refresh(sale)
+    ensure_cash_sale(db, sale)  # v4: venda paga/entregue alimenta o caixa
     return sale_out(sale)
 
 
@@ -824,6 +1041,7 @@ def admin_update_sale(sid: int, body: SaleStatusIn, admin: AdminUser = Depends(g
     s.status = body.status
     db.commit()
     db.refresh(s)
+    ensure_cash_sale(db, s)  # v4: ao confirmar o pagamento, entra no caixa
     return sale_out(s)
 
 
@@ -848,12 +1066,32 @@ def admin_update_order(oid: int, body: OrderStatusIn, admin: AdminUser = Depends
         db.add(sale)
         db.commit()
         db.refresh(sale)
+        ensure_cash_sale(db, sale)  # v4: pedido online pago alimenta o caixa
         return {"order": order_out(o), "sale": sale_out(sale)}
     db.refresh(o)
     return {"order": order_out(o)}
 
 
 # ---------- admin: service orders ----------
+def os_admin_out(db: Session, o: ServiceOrder) -> dict:
+    """Detalhe completo da OS para o admin (inclui CPF, checklist, itens,
+    valores e pagamento). O lookup público (os_public) NUNCA expõe CPF."""
+    d = os_public(o)
+    d.update({"id": o.id,
+              "customer": customer_out(o.customer) if o.customer else None,
+              "diagnosis": o.diagnosis, "photos": o.photos or [], "created_by": o.created_by,
+              "notes": o.notes, "serial_imei": o.serial_imei,
+              "technician": o.technician or "",
+              "checklist": o.checklist or {},
+              "labor_price": o.labor_price or 0, "discount": o.discount or 0,
+              "warranty_days": o.warranty_days if o.warranty_days is not None else 90,
+              "paid": bool(o.paid), "payment_method": o.payment_method or "",
+              "total": o.price_final if o.price_final is not None else compute_os_total(db, o),
+              "services": os_service_items_out(db, o),
+              "parts": os_part_items_out(db, o)})
+    return d
+
+
 @app.get("/api/admin/os")
 def admin_os_list(status: str = "", q: str = "", db: Session = Depends(get_db),
                   admin: AdminUser = Depends(get_current_admin)):
@@ -866,15 +1104,7 @@ def admin_os_list(status: str = "", q: str = "", db: Session = Depends(get_db),
             (ServiceOrder.protocol.ilike(like)) | (Customer.name.ilike(like)) |
             (Customer.phone.ilike(like)) | (ServiceOrder.model.ilike(like)) |
             (ServiceOrder.brand.ilike(like)))
-    out = []
-    for o in query.order_by(ServiceOrder.created_at.desc()).all():
-        d = os_public(o)
-        d.update({"id": o.id, "customer": {"name": o.customer.name, "phone": o.customer.phone,
-                                           "email": o.customer.email},
-                  "diagnosis": o.diagnosis, "photos": o.photos or [], "created_by": o.created_by,
-                  "notes": o.notes, "serial_imei": o.serial_imei})
-        out.append(d)
-    return out
+    return [os_admin_out(db, o) for o in query.order_by(ServiceOrder.created_at.desc()).all()]
 
 
 @app.get("/api/admin/os/{oid}")
@@ -883,32 +1113,36 @@ def admin_os_detail(oid: int, admin: AdminUser = Depends(get_current_admin),
     o = db.query(ServiceOrder).filter(ServiceOrder.id == oid).first()
     if not o:
         raise HTTPException(404, "OS não encontrada")
-    d = os_public(o)
-    d.update({"id": o.id, "customer": {"id": o.customer.id, "name": o.customer.name,
-                                       "phone": o.customer.phone, "email": o.customer.email,
-                                       "address": o.customer.address},
-              "diagnosis": o.diagnosis, "photos": o.photos or [], "created_by": o.created_by,
-              "notes": o.notes, "serial_imei": o.serial_imei})
-    return d
+    return os_admin_out(db, o)
 
 
 @app.post("/api/admin/os", status_code=201)
 def admin_create_os(body: OSIn, admin: AdminUser = Depends(get_current_admin),
                     db: Session = Depends(get_db)):
+    if body.device_type not in ("celular", "console", "computador", "outro"):
+        raise HTTPException(400, "device_type deve ser celular, console, computador ou outro")
+    cpf = _validate_cpf_or_400(body.customer_cpf)
     if body.customer_id:
         customer = db.query(Customer).filter(Customer.id == body.customer_id).first()
         if not customer:
             raise HTTPException(404, "Cliente não encontrado")
+        if cpf:
+            customer.cpf = cpf
+            db.commit()
     else:
         if not body.customer_name or not body.customer_phone:
             raise HTTPException(400, "Informe customer_id ou customer_name + customer_phone")
         customer = db.query(Customer).filter(Customer.phone == digits(body.customer_phone)).first()
         if not customer:
             customer = Customer(name=body.customer_name, phone=digits(body.customer_phone),
-                                whatsapp=digits(body.customer_phone), email=body.customer_email)
+                                whatsapp=digits(body.customer_phone), email=body.customer_email,
+                                cpf=cpf)
             db.add(customer)
             db.commit()
             db.refresh(customer)
+        elif cpf and not customer.cpf:
+            customer.cpf = cpf
+            db.commit()
     protocol = next_protocol(db)
     # IMEI: se informado e marca/modelo vazios, preenche pela base TAC local
     # (offline) e, só se o TAC for desconhecido e houver chave, FourZeroTwo.
@@ -925,13 +1159,118 @@ def admin_create_os(body: OSIn, admin: AdminUser = Depends(get_current_admin),
                        brand=brand, model=model, serial_imei=body.serial_imei,
                        problem=body.problem, diagnosis=body.diagnosis, status=body.status,
                        price_estimate=body.price_estimate, price_final=body.price_final,
-                       created_by=body.created_by, notes=body.notes)
+                       created_by=body.created_by, notes=body.notes,
+                       technician=body.technician or "",
+                       checklist=body.checklist or {},
+                       labor_price=body.labor_price or 0,
+                       discount=body.discount or 0,
+                       warranty_days=body.warranty_days if body.warranty_days is not None else 90)
     db.add(os_)
     db.commit()
     db.refresh(os_)
+    _add_os_services(db, os_, body.services)
+    _add_os_parts(db, os_, body.parts)
+    # Total calculado a partir de serviços + peças + mão de obra − desconto,
+    # salvo em price_final (a não ser que a loja tenha informado um valor
+    # final avulso no formulário).
+    if body.price_final is None:
+        refresh_os_total(db, os_)
     record_history(db, os_, "", body.status, "OS aberta", admin.email)
     notify(db, os_, "os_aberta", os_created_message(customer.name.split()[0], protocol, SITE_URL))
-    return {"protocol": protocol, "os_id": os_.id, "status": os_.status}
+    return {"protocol": protocol, "os_id": os_.id, "status": os_.status,
+            "total": os_.price_final,
+            "auto_print": get_printer_settings(db).auto_print}
+
+
+def _add_os_services(db: Session, os_: ServiceOrder, items: list[OSServiceIn]):
+    """Adiciona serviços do catálogo (ou avulsos) a uma OS e recalcula o total."""
+    for it in items or []:
+        if it.service_id:
+            svc = db.query(Service).filter(Service.id == it.service_id).first()
+            if not svc:
+                raise HTTPException(404, f"Serviço {it.service_id} não encontrado")
+            name = svc.name
+            price = it.price if it.price is not None else svc.price
+        else:
+            if not it.name.strip():
+                raise HTTPException(400, "Serviço avulso precisa de nome")
+            name, price = it.name.strip(), it.price if it.price is not None else 0
+        db.add(OSServiceItem(os_id=os_.id, service_id=it.service_id,
+                             name=name, price=price))
+    db.commit()
+    refresh_os_total(db, os_)
+
+
+def _add_os_parts(db: Session, os_: ServiceOrder, items: list[OSPartIn]):
+    """Adiciona peças (produtos do estoque) a uma OS e recalcula o total.
+    A baixa de estoque só acontece quando a OS é marcada como entregue."""
+    for it in items or []:
+        p = db.query(Product).filter(Product.id == it.product_id).first()
+        if not p:
+            raise HTTPException(404, f"Produto {it.product_id} não encontrado")
+        if it.qty < 1:
+            raise HTTPException(400, "Quantidade mínima é 1")
+        unit = it.unit_price if it.unit_price is not None else p.price
+        if unit is None:
+            raise HTTPException(400, f"Produto '{p.name}' está com preço sob consulta — informe unit_price")
+        db.add(OSPartItem(os_id=os_.id, product_id=p.id, name=p.name,
+                          qty=it.qty, unit_price=unit))
+    db.commit()
+    refresh_os_total(db, os_)
+
+
+@app.post("/api/admin/os/{oid}/services", status_code=201)
+def admin_os_add_service(oid: int, body: OSServiceIn,
+                         admin: AdminUser = Depends(get_current_admin),
+                         db: Session = Depends(get_db)):
+    os_ = db.query(ServiceOrder).filter(ServiceOrder.id == oid).first()
+    if not os_:
+        raise HTTPException(404, "OS não encontrada")
+    _add_os_services(db, os_, [body])
+    db.refresh(os_)
+    return os_admin_out(db, os_)
+
+
+@app.delete("/api/admin/os/{oid}/services/{item_id}")
+def admin_os_remove_service(oid: int, item_id: int,
+                            admin: AdminUser = Depends(get_current_admin),
+                            db: Session = Depends(get_db)):
+    it = db.query(OSServiceItem).filter(OSServiceItem.id == item_id,
+                                        OSServiceItem.os_id == oid).first()
+    if not it:
+        raise HTTPException(404, "Serviço não encontrado nesta OS")
+    os_ = db.query(ServiceOrder).filter(ServiceOrder.id == oid).first()
+    db.delete(it)
+    db.commit()
+    refresh_os_total(db, os_)
+    return os_admin_out(db, os_)
+
+
+@app.post("/api/admin/os/{oid}/parts", status_code=201)
+def admin_os_add_part(oid: int, body: OSPartIn,
+                      admin: AdminUser = Depends(get_current_admin),
+                      db: Session = Depends(get_db)):
+    os_ = db.query(ServiceOrder).filter(ServiceOrder.id == oid).first()
+    if not os_:
+        raise HTTPException(404, "OS não encontrada")
+    _add_os_parts(db, os_, [body])
+    db.refresh(os_)
+    return os_admin_out(db, os_)
+
+
+@app.delete("/api/admin/os/{oid}/parts/{item_id}")
+def admin_os_remove_part(oid: int, item_id: int,
+                         admin: AdminUser = Depends(get_current_admin),
+                         db: Session = Depends(get_db)):
+    it = db.query(OSPartItem).filter(OSPartItem.id == item_id,
+                                     OSPartItem.os_id == oid).first()
+    if not it:
+        raise HTTPException(404, "Peça não encontrada nesta OS")
+    os_ = db.query(ServiceOrder).filter(ServiceOrder.id == oid).first()
+    db.delete(it)
+    db.commit()
+    refresh_os_total(db, os_)
+    return os_admin_out(db, os_)
 
 
 @app.patch("/api/admin/os/{oid}")
@@ -941,23 +1280,69 @@ def admin_update_os(oid: int, body: OSStatusIn, admin: AdminUser = Depends(get_c
     if not os_:
         raise HTTPException(404, "OS não encontrada")
     was_pronto = os_.status == "pronto"
+    was_entregue = os_.status == "entregue"
     old_status = os_.status
+    if body.status not in OS_LABELS:
+        raise HTTPException(400, f"Status inválido: {body.status}")
     if body.status != old_status:
         os_.status = body.status
         record_history(db, os_, old_status, body.status,
                        body.history_note or "", admin.email)
     if body.diagnosis is not None:
         os_.diagnosis = body.diagnosis
-    if body.price_final is not None:
-        os_.price_final = body.price_final
     if body.notes is not None:
         os_.notes = body.notes
+    if body.technician is not None:
+        os_.technician = body.technician
+    if body.checklist is not None:
+        os_.checklist = body.checklist
+    if body.labor_price is not None:
+        os_.labor_price = body.labor_price
+    if body.discount is not None:
+        os_.discount = body.discount
+    if body.warranty_days is not None:
+        os_.warranty_days = body.warranty_days
+    if body.paid is not None:
+        os_.paid = body.paid
+    if body.payment_method is not None:
+        os_.payment_method = body.payment_method
+    # Valor final: se a loja informou, vale o informado; senão, recalcula a
+    # partir de serviços + peças + mão de obra − desconto.
+    if body.price_final is not None:
+        os_.price_final = body.price_final
+    elif any(v is not None for v in (body.labor_price, body.discount)):
+        os_.price_final = compute_os_total(db, os_)
     db.commit()
     if body.status == "pronto" and not was_pronto:
         notify(db, os_, "os_pronta",
                os_ready_message(os_.customer.name.split()[0], os_.protocol, os_.model or os_.device_type, SITE_URL))
+    if body.status == "entregue" and not was_entregue:
+        decrement_parts_stock(db, os_)  # baixa de estoque das peças utilizadas
+    ensure_cash_os(db, os_)  # v4: entregue + paga gera receita no caixa
     db.refresh(os_)
-    return os_public(os_)
+    return os_admin_out(db, os_)
+
+
+@app.get("/api/admin/os/{oid}/print")
+def admin_os_print(oid: int, admin: AdminUser = Depends(get_current_admin),
+                   db: Session = Depends(get_db)):
+    """Dados da OS para impressão térmica (80mm) — admin apenas.
+
+    O frontend imprime via window.print com CSS @media print 80mm
+    (2 vias: cliente + assistência). Ver docs/impressora-termica.md.
+    """
+    os_ = db.query(ServiceOrder).filter(ServiceOrder.id == oid).first()
+    if not os_:
+        raise HTTPException(404, "OS não encontrada")
+    ps = get_printer_settings(db)
+    d = os_admin_out(db, os_)
+    d["store"] = {"name": STORE_NAME, "address": STORE_ADDRESS, "cep": STORE_CEP,
+                  "whatsapp": STORE_WHATSAPP, "email": STORE_EMAIL, "hours": STORE_HOURS}
+    d["printer"] = {"name": ps.name, "width_mm": ps.width_mm, "copies": ps.copies}
+    d["warranty_until"] = None
+    if os_.created_at and os_.warranty_days:
+        d["warranty_until"] = (os_.created_at + timedelta(days=os_.warranty_days)).date().isoformat()
+    return d
 
 
 @app.post("/api/admin/os/{oid}/ready")
@@ -975,6 +1360,159 @@ def admin_os_ready(oid: int, admin: AdminUser = Depends(get_current_admin),
                os_ready_message(os_.customer.name.split()[0], os_.protocol, os_.model or os_.device_type, SITE_URL))
     db.refresh(os_)
     return os_public(os_)
+
+
+# ---------- admin: serviços fixos (tabela de preços) ----------
+def service_out(s: Service) -> dict:
+    return {"id": s.id, "name": s.name, "device_type": s.device_type,
+            "price": s.price, "active": s.active}
+
+
+@app.get("/api/admin/services")
+def admin_services(device_type: str = "", active_only: bool = False,
+                   admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    q = db.query(Service)
+    if device_type:
+        q = q.filter(Service.device_type == device_type)
+    if active_only:
+        q = q.filter(Service.active.is_(True))
+    return [service_out(s) for s in q.order_by(Service.device_type, Service.name).all()]
+
+
+@app.post("/api/admin/services", status_code=201)
+def admin_create_service(body: ServiceIn, admin: AdminUser = Depends(get_current_admin),
+                         db: Session = Depends(get_db)):
+    if body.device_type not in ("celular", "console", "computador", "outros"):
+        raise HTTPException(400, "device_type deve ser celular, console, computador ou outros")
+    if body.price < 0:
+        raise HTTPException(400, "Preço não pode ser negativo")
+    s = Service(name=body.name.strip(), device_type=body.device_type,
+                price=body.price, active=body.active)
+    db.add(s)
+    db.commit()
+    db.refresh(s)
+    return service_out(s)
+
+
+@app.put("/api/admin/services/{sid}")
+def admin_update_service(sid: int, body: ServiceIn, admin: AdminUser = Depends(get_current_admin),
+                         db: Session = Depends(get_db)):
+    s = db.query(Service).filter(Service.id == sid).first()
+    if not s:
+        raise HTTPException(404, "Serviço não encontrado")
+    if body.device_type not in ("celular", "console", "computador", "outros"):
+        raise HTTPException(400, "device_type deve ser celular, console, computador ou outros")
+    s.name, s.device_type, s.price, s.active = body.name.strip(), body.device_type, body.price, body.active
+    db.commit()
+    db.refresh(s)
+    return service_out(s)
+
+
+@app.delete("/api/admin/services/{sid}")
+def admin_delete_service(sid: int, admin: AdminUser = Depends(get_current_admin),
+                         db: Session = Depends(get_db)):
+    s = db.query(Service).filter(Service.id == sid).first()
+    if not s:
+        raise HTTPException(404, "Serviço não encontrado")
+    if db.query(OSServiceItem).filter(OSServiceItem.service_id == sid).count():
+        # Não apaga: desativa, para OS antigas manterem o histórico.
+        s.active = False
+        db.commit()
+        return {"ok": True, "message": "Serviço desativado (já usado em OS — não apagado)."}
+    db.delete(s)
+    db.commit()
+    return {"ok": True}
+
+
+# ---------- admin: caixa ----------
+PAYMENT_METHODS = ["dinheiro", "pix", "cartao_debito", "cartao_credito", "mercado_pago"]
+
+
+def cash_out(e: CashEntry) -> dict:
+    return {"id": e.id, "kind": e.kind, "origin": e.origin, "origin_id": e.origin_id,
+            "amount": e.amount, "method": e.method, "description": e.description,
+            "created_at": e.created_at.isoformat() if e.created_at else None}
+
+
+@app.get("/api/admin/cash")
+def admin_cash(date_from: str = "", date_to: str = "", method: str = "",
+               admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    q = db.query(CashEntry)
+    if date_from:
+        q = q.filter(func.date(CashEntry.created_at) >= date_from)
+    if date_to:
+        q = q.filter(func.date(CashEntry.created_at) <= date_to)
+    if method:
+        q = q.filter(CashEntry.method == method)
+    return [cash_out(e) for e in q.order_by(CashEntry.created_at.desc()).all()]
+
+
+@app.post("/api/admin/cash", status_code=201)
+def admin_create_cash(body: CashIn, admin: AdminUser = Depends(get_current_admin),
+                      db: Session = Depends(get_db)):
+    if body.kind not in ("entrada", "saida"):
+        raise HTTPException(400, "kind deve ser entrada ou saida")
+    if body.amount <= 0:
+        raise HTTPException(400, "Valor precisa ser maior que zero")
+    e = CashEntry(kind=body.kind, origin="manual", origin_id=None, amount=round(body.amount, 2),
+                  method=body.method, description=body.description, created_by=admin.email)
+    db.add(e)
+    db.commit()
+    db.refresh(e)
+    return cash_out(e)
+
+
+@app.get("/api/admin/cash/summary")
+def admin_cash_summary(date_from: str = "", date_to: str = "",
+                       admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    """Resumo do caixa: saldo, entradas/saídas, por método e por período.
+
+    Sem datas, resume o dia de hoje. O relatório de OS pagas no período e o
+    ticket médio vêm junto — é o "fechamento do dia" da loja.
+    """
+    today = datetime.now(timezone.utc).date().isoformat()
+    date_from = date_from or today
+    date_to = date_to or today
+    q = db.query(CashEntry).filter(func.date(CashEntry.created_at) >= date_from,
+                                  func.date(CashEntry.created_at) <= date_to)
+    entries = q.all()
+    total_in = sum(e.amount for e in entries if e.kind == "entrada")
+    total_out = sum(e.amount for e in entries if e.kind == "saida")
+    by_method: dict[str, float] = {}
+    for e in entries:
+        by_method[e.method] = by_method.get(e.method, 0) + (e.amount if e.kind == "entrada" else -e.amount)
+    os_paid = db.query(ServiceOrder).filter(
+        ServiceOrder.status == "entregue", ServiceOrder.paid.is_(True),
+        func.date(ServiceOrder.updated_at) >= date_from,
+        func.date(ServiceOrder.updated_at) <= date_to).all()
+    os_total = sum((o.price_final or 0) for o in os_paid)
+    return {"date_from": date_from, "date_to": date_to,
+            "entradas": round(total_in, 2), "saidas": round(total_out, 2),
+            "saldo": round(total_in - total_out, 2),
+            "by_method": {k: round(v, 2) for k, v in by_method.items()},
+            "entries_count": len(entries),
+            "os_pagas": len(os_paid), "os_total": round(os_total, 2),
+            "ticket_medio_os": round(os_total / len(os_paid), 2) if os_paid else 0}
+
+
+# ---------- admin: impressora térmica ----------
+@app.get("/api/admin/printer")
+def admin_printer_get(admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    ps = get_printer_settings(db)
+    return {"name": ps.name, "width_mm": ps.width_mm, "auto_print": ps.auto_print,
+            "copies": ps.copies, "qz_host": ps.qz_host, "qz_port": ps.qz_port}
+
+
+@app.put("/api/admin/printer")
+def admin_printer_put(body: PrinterIn, admin: AdminUser = Depends(get_current_admin),
+                      db: Session = Depends(get_db)):
+    ps = get_printer_settings(db)
+    ps.name, ps.width_mm, ps.auto_print, ps.copies = body.name, body.width_mm, body.auto_print, body.copies
+    ps.qz_host, ps.qz_port = body.qz_host, body.qz_port
+    db.commit()
+    db.refresh(ps)
+    return {"name": ps.name, "width_mm": ps.width_mm, "auto_print": ps.auto_print,
+            "copies": ps.copies, "qz_host": ps.qz_host, "qz_port": ps.qz_port}
 
 
 # ---------- admin: IMEI / base TAC (offline) ----------

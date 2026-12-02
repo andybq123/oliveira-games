@@ -22,6 +22,8 @@ class ProductStatus(str, enum.Enum):
 class OSStatus(str, enum.Enum):
     RECEBIDO = "recebido"
     EM_ANALISE = "em_analise"
+    AGUARDANDO_APROVACAO = "aguardando_aprovacao"
+    APROVADO = "aprovado"
     AGUARDANDO_PECA = "aguardando_peca"
     EM_REPARO = "em_reparo"
     PRONTO = "pronto"
@@ -32,6 +34,8 @@ class OSStatus(str, enum.Enum):
 OS_LABELS = {
     "recebido": "Recebido",
     "em_analise": "Em análise",
+    "aguardando_aprovacao": "Aguardando aprovação",
+    "aprovado": "Aprovado",
     "aguardando_peca": "Aguardando peça",
     "em_reparo": "Em reparo",
     "pronto": "Pronto para retirada",
@@ -40,7 +44,8 @@ OS_LABELS = {
 }
 
 # Ordered timeline for the public tracker (cancelado is shown separately).
-OS_TIMELINE = ["recebido", "em_analise", "em_reparo", "pronto", "entregue"]
+OS_TIMELINE = ["recebido", "em_analise", "aguardando_aprovacao", "aprovado",
+               "em_reparo", "pronto", "entregue"]
 
 
 class Category(Base):
@@ -112,7 +117,15 @@ class ServiceOrder(Base):
     diagnosis = Column(Text, default="")
     status = Column(String(30), default=OSStatus.RECEBIDO.value, index=True)
     price_estimate = Column(Float, nullable=True)
-    price_final = Column(Float, nullable=True)
+    price_final = Column(Float, nullable=True)  # total calculado (serviços + peças + mão de obra - desconto)
+    # v4: OS completa (celular, console ou computador)
+    technician = Column(String(255), default="")  # técnico responsável
+    checklist = Column(JSON, default=dict)  # estado físico na entrada: tela, traseira, botões, bateria, acessórios, observações
+    labor_price = Column(Float, default=0)  # valor da mão de obra
+    discount = Column(Float, default=0)  # desconto em R$
+    warranty_days = Column(Integer, default=90)  # garantia do serviço em dias
+    paid = Column(Boolean, default=False)  # cliente pagou?
+    payment_method = Column(String(40), default="")  # dinheiro | pix | cartao_debito | cartao_credito
     photos = Column(JSON, default=list)  # list of /uploads/os/{protocol}/file.jpg
     created_by = Column(String(30), default="loja")  # loja | agente_muse | site
     notes = Column(Text, default="")  # internal comments (never shown publicly)
@@ -235,4 +248,90 @@ class BudgetRequest(Base):
     problem = Column(Text, default="")
     status = Column(String(30), default="novo", index=True)  # novo | respondido | convertido | arquivado
     created_at = Column(DateTime, default=now)
+    updated_at = Column(DateTime, default=now, onupdate=now)
+
+
+class Service(Base):
+    """Serviço fixo da tabela de preços (v4) — ex.: troca de bateria.
+
+    device_type: celular | console | computador | outros (qual aparelho atende).
+    O preço é o valor de referência; na OS o valor pode ser ajustado (o item
+    da OS guarda um snapshot do nome/preço, então a tabela pode mudar sem
+    alterar OS antigas).
+    """
+    __tablename__ = "services"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(255), nullable=False)
+    device_type = Column(String(40), nullable=False, default="celular", index=True)
+    price = Column(Float, nullable=False, default=0)
+    active = Column(Boolean, default=True, index=True)
+    created_at = Column(DateTime, default=now)
+    updated_at = Column(DateTime, default=now, onupdate=now)
+
+
+class OSServiceItem(Base):
+    """Serviço do catálogo aplicado a uma OS (v4). Snapshot de nome/preço."""
+    __tablename__ = "os_service_items"
+    id = Column(Integer, primary_key=True, index=True)
+    os_id = Column(Integer, ForeignKey("service_orders.id"), nullable=False, index=True)
+    service_id = Column(Integer, ForeignKey("services.id"), nullable=True)
+    name = Column(String(255), nullable=False)
+    price = Column(Float, nullable=False, default=0)
+    created_at = Column(DateTime, default=now)
+    service_order = relationship("ServiceOrder", backref="service_items")
+
+
+class OSPartItem(Base):
+    """Peça utilizada numa OS (v4) — produto do estoque.
+
+    A baixa de estoque acontece quando a OS é marcada como entregue.
+    Snapshot de nome/preço unitário para a OS não mudar se o produto mudar.
+    """
+    __tablename__ = "os_part_items"
+    id = Column(Integer, primary_key=True, index=True)
+    os_id = Column(Integer, ForeignKey("service_orders.id"), nullable=False, index=True)
+    product_id = Column(Integer, ForeignKey("products.id"), nullable=False)
+    name = Column(String(255), nullable=False)
+    qty = Column(Integer, nullable=False, default=1)
+    unit_price = Column(Float, nullable=False, default=0)
+    created_at = Column(DateTime, default=now)
+    service_order = relationship("ServiceOrder", backref="part_items")
+    product = relationship("Product")
+
+
+class CashEntry(Base):
+    """Lançamento de caixa (v4): entrada ou saída.
+
+    origin: os (OS entregue e paga), venda (venda paga/entregue) ou manual.
+    origin_id: id da OS ou da venda (None quando manual).
+    method: dinheiro | pix | cartao_debito | cartao_credito | mercado_pago.
+    """
+    __tablename__ = "cash_entries"
+    id = Column(Integer, primary_key=True, index=True)
+    kind = Column(String(10), nullable=False, index=True)  # entrada | saida
+    origin = Column(String(20), nullable=False, default="manual", index=True)
+    origin_id = Column(Integer, nullable=True)
+    amount = Column(Float, nullable=False)
+    method = Column(String(40), default="dinheiro", index=True)
+    description = Column(String(500), default="")
+    created_at = Column(DateTime, default=now)
+    created_by = Column(String(255), default="")
+
+
+class PrinterSettings(Base):
+    """Configuração da impressora térmica (v4) — uma única linha (id=1).
+
+    A impressão real no navegador é via window.print com layout 80mm.
+    A impressão direta ESC/POS bruta exige o QZ Tray no PC da loja
+    (ver docs/impressora-termica.md); qz_host/qz_port guardam o endereço
+    dele. Sem QZ Tray, o sistema imprime pela tela de impressão do navegador.
+    """
+    __tablename__ = "printer_settings"
+    id = Column(Integer, primary_key=True)  # sempre 1
+    name = Column(String(255), default="Impressora térmica")
+    width_mm = Column(Integer, default=80)
+    auto_print = Column(Boolean, default=False)  # imprimir automaticamente ao criar OS
+    copies = Column(Integer, default=2)  # via do cliente + via da assistência
+    qz_host = Column(String(255), default="localhost")
+    qz_port = Column(Integer, default=8181)
     updated_at = Column(DateTime, default=now, onupdate=now)

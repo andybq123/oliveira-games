@@ -420,3 +420,216 @@ def test_import_tac_dry_run_on_sample(tmp_path):
     finally:
         db.close()
 
+
+
+# ---------- v4: CPF, serviços fixos, OS completa, caixa, impressora ----------
+def test_cpf_valid_and_invalid():
+    h = _login()
+    # CPF válido conhecido (529.982.247-25): aceita com máscara, guarda formatado na saída
+    r = client.post("/api/admin/customers", headers=h, json={
+        "name": "Carlos CPF", "phone": "(47) 99999-0100", "cpf": "529.982.247-25"})
+    assert r.status_code == 201, r.text
+    assert r.json()["cpf"] == "529.982.247-25"
+    # CPF com dígito errado é rejeitado
+    r = client.post("/api/admin/customers", headers=h, json={
+        "name": "Golpista", "phone": "(47) 99999-0101", "cpf": "529.982.247-26"})
+    assert r.status_code == 400
+    # CPF com todos os dígitos iguais é rejeitado
+    r = client.post("/api/admin/customers", headers=h, json={
+        "name": "Falso", "phone": "(47) 99999-0102", "cpf": "111.111.111-11"})
+    assert r.status_code == 400
+    # sem CPF funciona (campo opcional)
+    r = client.post("/api/admin/customers", headers=h, json={
+        "name": "Sem CPF", "phone": "(47) 99999-0103"})
+    assert r.status_code == 201 and r.json()["cpf"] == ""
+    # atualização com CPF inválido também é rejeitada
+    cid = client.get("/api/admin/customers", headers=h).json()[0]["id"]
+    r = client.put(f"/api/admin/customers/{cid}", headers=h, json={"cpf": "123"})
+    assert r.status_code == 400
+
+
+def test_services_seed_and_crud():
+    h = _login()
+    r = client.get("/api/admin/services", headers=h)
+    assert r.status_code == 200, r.text
+    services = r.json()
+    assert len(services) >= 14  # seed v4: 5 celular + 4 console + 5 computador
+    assert any(s["name"] == "Troca de bateria" and s["device_type"] == "celular"
+               and s["price"] == 149.90 for s in services)
+    assert any(s["name"] == "Limpeza interna + troca de pasta térmica"
+               and s["device_type"] == "console" for s in services)
+    assert any(s["name"] == "Formatação + backup" and s["device_type"] == "computador"
+               for s in services)
+    # filtro por tipo de aparelho
+    r = client.get("/api/admin/services", headers=h, params={"device_type": "console"})
+    assert all(s["device_type"] == "console" for s in r.json())
+    # CRUD: criar, editar preço, desativar
+    r = client.post("/api/admin/services", headers=h, json={
+        "name": "Troca de tela PS5", "device_type": "console", "price": 399.90})
+    assert r.status_code == 201, r.text
+    sid = r.json()["id"]
+    r = client.put(f"/api/admin/services/{sid}", headers=h, json={
+        "name": "Troca de tela PS5", "device_type": "console", "price": 379.90, "active": True})
+    assert r.status_code == 200 and r.json()["price"] == 379.90
+    r = client.delete(f"/api/admin/services/{sid}", headers=h)
+    assert r.status_code == 200  # nunca usado em OS: apaga de verdade
+    assert client.get("/api/admin/services", headers=h).json() == [
+        s for s in client.get("/api/admin/services", headers=h).json() if s["id"] != sid]
+
+
+def _make_os(h, **over):
+    body = {"customer_name": "Dona OS", "customer_phone": "(47) 99999-0200",
+            "device_type": "celular", "brand": "Samsung", "model": "Galaxy A54",
+            "problem": "Tela quebrada", "technician": "Anderson",
+            "checklist": {"tela": "trincada", "traseira": "ok", "botoes": "ok",
+                          "bateria": "viciada", "acessorios": "capa", "observacoes": "riscos na lateral"}}
+    body.update(over)
+    r = client.post("/api/admin/os", headers=h, json=body)
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def test_os_complete_with_services_parts_and_total():
+    h = _login()
+    services = client.get("/api/admin/services", headers=h).json()
+    bateria = next(s for s in services if s["name"] == "Troca de bateria")
+    tela = next(s for s in services if s["name"] == "Troca de tela")
+    prods = client.get("/api/products").json()
+    peca = next(p for p in prods if p["name"] == "Fone i12 TWS")
+    stock_before = peca["stock"]
+    os_ = _make_os(h, services=[{"service_id": bateria["id"]}, {"service_id": tela["id"]}],
+                   parts=[{"product_id": peca["id"], "qty": 1}],
+                   labor_price=50.0, discount=20.0, warranty_days=90)
+    assert os_["total"] == pytest.approx(149.90 + 349.90 + 59.99 + 50.0 - 20.0)
+    detail = client.get(f"/api/admin/os/{os_['os_id']}", headers=h).json()
+    assert detail["technician"] == "Anderson"
+    assert detail["checklist"]["tela"] == "trincada"
+    assert detail["checklist"]["acessorios"] == "capa"
+    assert len(detail["services"]) == 2 and len(detail["parts"]) == 1
+    assert detail["warranty_days"] == 90
+    # adicionar serviço avulso e remover um serviço recalcula o total
+    r = client.post(f"/api/admin/os/{os_['os_id']}/services", headers=h,
+                    json={"name": "Limpeza de conector", "price": 30.0})
+    assert r.status_code == 201, r.text
+    assert r.json()["total"] == pytest.approx(149.90 + 349.90 + 59.99 + 50.0 - 20.0 + 30.0)
+    item_id = r.json()["services"][-1]["id"]
+    r = client.delete(f"/api/admin/os/{os_['os_id']}/services/{item_id}", headers=h)
+    assert r.status_code == 200 and r.json()["total"] == pytest.approx(149.90 + 349.90 + 59.99 + 50.0 - 20.0)
+    # estoque da peça só baixa ao entregar a OS, não antes
+    assert client.get(f"/api/products/{peca['slug']}").json()["stock"] == stock_before
+    # fluxo completo de status da v4
+    for st in ["em_analise", "aguardando_aprovacao", "aprovado", "em_reparo", "pronto"]:
+        r = client.patch(f"/api/admin/os/{os_['os_id']}", headers=h, json={"status": st})
+        assert r.status_code == 200, r.text
+    r = client.patch(f"/api/admin/os/{os_['os_id']}", headers=h,
+                     json={"status": "entregue", "paid": True, "payment_method": "pix"})
+    assert r.status_code == 200, r.text
+    assert client.get(f"/api/products/{peca['slug']}").json()["stock"] == max(0, stock_before - 1)
+
+
+def test_os_delivered_and_paid_creates_cash_entry():
+    h = _login()
+    services = client.get("/api/admin/services", headers=h).json()
+    bateria = next(s for s in services if s["name"] == "Troca de bateria")
+    os_ = _make_os(h, services=[{"service_id": bateria["id"]}], labor_price=10.0)
+    total = 149.90 + 10.0
+    # entregue sem pagar NÃO gera caixa
+    r = client.patch(f"/api/admin/os/{os_['os_id']}", headers=h, json={"status": "entregue"})
+    assert r.status_code == 200
+    cash = client.get("/api/admin/cash", headers=h).json()
+    assert not [e for e in cash if e["origin"] == "os" and e["origin_id"] == os_["os_id"]]
+    # marcar paga depois (já entregue) gera o lançamento
+    r = client.patch(f"/api/admin/os/{os_['os_id']}", headers=h,
+                     json={"status": "entregue", "paid": True, "payment_method": "dinheiro"})
+    assert r.status_code == 200
+    cash = client.get("/api/admin/cash", headers=h).json()
+    entries = [e for e in cash if e["origin"] == "os" and e["origin_id"] == os_["os_id"]]
+    assert len(entries) == 1
+    assert entries[0]["kind"] == "entrada" and entries[0]["amount"] == pytest.approx(total)
+    assert entries[0]["method"] == "dinheiro"
+    # idempotente: repetir o PATCH não duplica o lançamento
+    client.patch(f"/api/admin/os/{os_['os_id']}", headers=h,
+                 json={"status": "entregue", "paid": True, "payment_method": "dinheiro"})
+    cash = client.get("/api/admin/cash", headers=h).json()
+    assert len([e for e in cash if e["origin"] == "os" and e["origin_id"] == os_["os_id"]]) == 1
+    # resumo do caixa do dia reflete a OS paga
+    s = client.get("/api/admin/cash/summary", headers=h).json()
+    assert s["os_pagas"] == 1 and s["os_total"] == pytest.approx(total)
+    assert s["ticket_medio_os"] == pytest.approx(total)
+    assert s["saldo"] == pytest.approx(total)
+
+
+def test_sale_paid_creates_cash_entry_and_manual_cash():
+    h = _login()
+    prods = client.get("/api/products").json()
+    p = next(x for x in prods if x["name"] == "iPhone 15 Pro 256GB")
+    r = client.post("/api/admin/sales", headers=h, json={
+        "channel": "fisica", "items": [{"product_id": p["id"], "qty": 1}],
+        "payment_method": "pix", "status": "pago"})
+    assert r.status_code == 201, r.text
+    cash = client.get("/api/admin/cash", headers=h).json()
+    entries = [e for e in cash if e["origin"] == "venda" and e["origin_id"] == r.json()["id"]]
+    assert len(entries) == 1 and entries[0]["amount"] == 4199.99
+    # lançamento manual (saída) e resumo por método
+    r = client.post("/api/admin/cash", headers=h, json={
+        "kind": "saida", "amount": 200.0, "method": "dinheiro",
+        "description": "Compra de material de limpeza"})
+    assert r.status_code == 201, r.text
+    assert r.json()["origin"] == "manual"
+    s = client.get("/api/admin/cash/summary", headers=h).json()
+    assert s["entradas"] == pytest.approx(4199.99)
+    assert s["saidas"] == pytest.approx(200.0)
+    assert s["saldo"] == pytest.approx(3999.99)
+    assert s["by_method"]["pix"] == pytest.approx(4199.99)
+    # valor inválido é rejeitado
+    assert client.post("/api/admin/cash", headers=h, json={
+        "kind": "entrada", "amount": 0, "method": "pix"}).status_code == 400
+
+
+def test_os_print_data_includes_cpf_and_totals():
+    h = _login()
+    services = client.get("/api/admin/services", headers=h).json()
+    bateria = next(s for s in services if s["name"] == "Troca de bateria")
+    os_ = _make_os(h, customer_cpf="529.982.247-25",
+                   services=[{"service_id": bateria["id"]}], labor_price=10.0)
+    r = client.get(f"/api/admin/os/{os_['os_id']}/print", headers=h)
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["customer"]["cpf"] == "529.982.247-25"
+    assert d["total"] == pytest.approx(159.90)
+    assert d["store"]["name"] == "Oliveira Games e Telefonia"
+    assert d["printer"]["copies"] == 2 and d["printer"]["width_mm"] == 80
+    assert d["warranty_days"] == 90 and d["warranty_until"]
+    # o lookup PÚBLICO continua sem CPF e sem telefone
+    pub = client.get("/api/os/lookup", params={"protocolo": os_["protocol"]}).json()
+    assert "529" not in str(pub) and "99999" not in str(pub)
+    # sem login, a impressão é negada
+    assert client.get(f"/api/admin/os/{os_['os_id']}/print").status_code == 401
+
+
+def test_printer_settings_crud():
+    h = _login()
+    r = client.get("/api/admin/printer", headers=h)
+    assert r.status_code == 200, r.text
+    assert r.json()["width_mm"] == 80 and r.json()["copies"] == 2
+    assert r.json()["auto_print"] is False
+    r = client.put("/api/admin/printer", headers=h, json={
+        "name": "Elgin i9", "width_mm": 80, "auto_print": True, "copies": 2,
+        "qz_host": "localhost", "qz_port": 8181})
+    assert r.status_code == 200, r.text
+    assert r.json()["name"] == "Elgin i9" and r.json()["auto_print"] is True
+    # persiste
+    assert client.get("/api/admin/printer", headers=h).json()["name"] == "Elgin i9"
+
+
+def test_os_new_statuses_in_labels():
+    h = _login()
+    os_ = _make_os(h)
+    r = client.patch(f"/api/admin/os/{os_['os_id']}", headers=h,
+                     json={"status": "aguardando_aprovacao"})
+    assert r.status_code == 200 and r.json()["status_label"] == "Aguardando aprovação"
+    r = client.patch(f"/api/admin/os/{os_['os_id']}", headers=h, json={"status": "aprovado"})
+    assert r.status_code == 200 and r.json()["status_label"] == "Aprovado"
+    # status inexistente é rejeitado
+    assert client.patch(f"/api/admin/os/{os_['os_id']}", headers=h,
+                        json={"status": "nao_existe"}).status_code == 400

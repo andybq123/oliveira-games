@@ -9,6 +9,21 @@ export interface Category {
   id: number; name: string; slug: string; parent_id: number | null;
   children: Category[];
 }
+export interface ServiceItem {
+  id: number; name: string; device_type: string; price: number; active: boolean;
+}
+export interface CashEntry {
+  id: number; kind: 'entrada' | 'saida'; origin: string; origin_id: number | null;
+  amount: number; method: string; description: string; created_at: string | null;
+}
+export interface PrinterSettings {
+  name: string; width_mm: number; auto_print: boolean; copies: number;
+  qz_host: string; qz_port: number;
+}
+export interface Customer {
+  id: number; name: string; phone: string; whatsapp: string; email: string;
+  cpf: string; address: string;
+}
 export const API = '';
 export const WA_NUMBER = '5547991794545';
 export const waLink = (msg: string) => `https://wa.me/${WA_NUMBER}?text=${encodeURIComponent(msg)}`;
