@@ -1,0 +1,17 @@
+# Oliveira Games — oliveiragames.com.br
+# Caddy obtém o certificado HTTPS automaticamente (Let's Encrypt).
+# Aponte o DNS do domínio para o IP da VPS antes de subir.
+oliveiragames.com.br {
+    encode gzip
+    # API + uploads
+    handle /api/* {
+        reverse_proxy api:8000
+    }
+    handle /uploads/* {
+        reverse_proxy api:8000
+    }
+    # Site (React)
+    handle {
+        reverse_proxy web:80
+    }
+}

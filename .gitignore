@@ -1,0 +1,13 @@
+.env
+data/
+uploads/*
+!uploads/.gitkeep
+backend/__pycache__/
+backend/.venv/
+backend/*.db
+backend/test_*.db
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+.pytest_cache/
+*.pyc
