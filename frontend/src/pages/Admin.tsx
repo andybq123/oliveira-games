@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { authHeaders, brl, fetchCategories, type Category, type Product } from '../api'
+import { authHeaders, brl, fetchCategories, lookupImei, type Category, type Product } from '../api'
 
 const STATUSES = ['recebido', 'em_analise', 'aguardando_peca', 'em_reparo', 'pronto', 'entregue', 'cancelado']
 const STATUS_LABELS: Record<string, string> = {
@@ -57,23 +57,34 @@ export default function Admin() {
   const [saleCustomer, setSaleCustomer] = useState('')
   // nova categoria
   const [cf, setCf] = useState({ name: '', parent_id: '' })
+  // nova OS (aberta só pela loja — o cliente não abre OS pelo site)
+  const [osf, setOsf] = useState({ customer_name: '', customer_phone: '', device_type: 'celular', brand: '', model: '', serial_imei: '', problem: '', price_estimate: '' })
+  const [imeiMsg, setImeiMsg] = useState('')
+  const [imeiOk, setImeiOk] = useState('')
+  // pedidos de orçamento + base TAC
+  const [budgets, setBudgets] = useState<{ id: number; name: string; phone: string; device_type: string; brand: string; model: string; problem: string; status: string; created_at: string | null }[]>([])
+  const [tac, setTac] = useState<{ total: number; by_source: Record<string, number>; fourzerotwo_configured: boolean } | null>(null)
   // troca de senha
   const [pw, setPw] = useState({ current: '', next: '' })
 
   const load = async () => {
     const h = authHeaders()
-    const [s, o, p, c, v] = await Promise.all([
+    const [s, o, p, c, v, b, t] = await Promise.all([
       fetch('/api/admin/stats', { headers: h }),
       fetch('/api/admin/os', { headers: h }),
       fetch('/api/admin/products', { headers: h }),
       fetch('/api/admin/categories', { headers: h }),
       fetch('/api/admin/sales', { headers: h }),
+      fetch('/api/admin/budget-requests', { headers: h }),
+      fetch('/api/admin/tac/status', { headers: h }),
     ])
     if (s.ok) setStats(await s.json())
     if (o.ok) setOsList(await o.json())
     if (p.ok) setProducts(await p.json())
     if (c.ok) setCategories(await c.json())
     if (v.ok) setSales(await v.json())
+    if (b.ok) setBudgets(await b.json())
+    if (t.ok) setTac(await t.json())
   }
   useEffect(() => { if (token) { load(); fetchCategories().then(setCategories) } }, [token]) // eslint-disable-line
 
@@ -180,6 +191,47 @@ export default function Admin() {
     const r = await api('/api/admin/change-password', 'POST', { current_password: pw.current, new_password: pw.next })
     if (!r.ok) { setError('Senha atual incorreta ou nova senha com menos de 8 caracteres.'); return }
     setPw({ current: '', next: '' }); setOk('Senha alterada. Use a nova senha no próximo login.')
+  }
+
+  /** Consulta o IMEI na base TAC local (Osmocom -> MoazEb) e preenche marca/modelo. */
+  const lookupImeiForOs = async () => {
+    setImeiMsg(''); setImeiOk('')
+    const imei = osf.serial_imei.trim()
+    if (!imei) { setImeiMsg('Digite o IMEI (15 dígitos) para consultar.'); return }
+    try {
+      const d = await lookupImei(imei)
+      setOsf(f => ({ ...f, brand: d.brand, model: d.model }))
+      setImeiOk(`Aparelho identificado: ${d.brand} ${d.model} (fonte: ${d.source === 'osmocom' ? 'Osmocom' : d.source === 'moazeb' ? 'MoazEb' : 'FourZeroTwo'}). Confira os dados antes de salvar.`)
+    } catch (err) {
+      const e = err as Error & { manualFill?: boolean }
+      setImeiMsg(e.manualFill ? 'Aparelho não encontrado pelo IMEI — preencha marca e modelo manualmente.' : e.message)
+    }
+  }
+
+  const createOs = async (e: React.FormEvent) => {
+    e.preventDefault(); setError(''); setImeiMsg('')
+    const r = await api('/api/admin/os', 'POST', {
+      customer_name: osf.customer_name, customer_phone: osf.customer_phone,
+      device_type: osf.device_type, brand: osf.brand, model: osf.model,
+      serial_imei: osf.serial_imei, problem: osf.problem,
+      price_estimate: osf.price_estimate ? parseFloat(osf.price_estimate) : null,
+    })
+    if (!r.ok) { setError('Falha ao abrir a OS. Confira nome, telefone e problema.'); return }
+    const d = await r.json()
+    setOsf({ customer_name: '', customer_phone: '', device_type: 'celular', brand: '', model: '', serial_imei: '', problem: '', price_estimate: '' })
+    setOk(`OS ${d.protocol} aberta. Protocolo enviado ao cliente no WhatsApp.`)
+    load()
+  }
+
+  const setBudgetStatus = async (id: number, status: string) => {
+    const r = await api(`/api/admin/budget-requests/${id}`, 'PATCH', { status })
+    if (r.ok) { setOk('Pedido de orçamento atualizado.'); load() } else setError('Falha ao atualizar o pedido.')
+  }
+
+  const importTac = async () => {
+    const r = await api('/api/admin/tac/import', 'POST')
+    if (r.ok) setOk('Importação da base TAC completa iniciada em segundo plano (~290 mil TACs). Acompanhe em alguns minutos.')
+    else setError('Falha ao iniciar a importação da base TAC.')
   }
 
   const filteredOs = osList.filter(o =>
@@ -292,6 +344,53 @@ export default function Admin() {
 
       {tab === 'os' && (
         <>
+          <h2>Nova OS — aberta pela loja</h2>
+          <p style={{ color: 'var(--muted)' }}>O cliente não abre OS pelo site. Informe só o IMEI e use <strong>Consultar IMEI</strong> para preencher marca e modelo pela base TAC (Osmocom + MoazEb). Se o aparelho não for encontrado, preencha marca e modelo manualmente.</p>
+          <form onSubmit={createOs} style={{ maxWidth: 'none' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+              <div>
+                <label>Nome do cliente</label>
+                <input value={osf.customer_name} onChange={e => setOsf({ ...osf, customer_name: e.target.value })} placeholder="Ex.: Maria Silva" />
+              </div>
+              <div>
+                <label>Telefone / WhatsApp</label>
+                <input value={osf.customer_phone} onChange={e => setOsf({ ...osf, customer_phone: e.target.value })} placeholder="(47) 99999-0000" />
+              </div>
+              <div>
+                <label>IMEI (15 dígitos)</label>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input value={osf.serial_imei} onChange={e => setOsf({ ...osf, serial_imei: e.target.value })} placeholder="Ex.: 356938035643809" />
+                  <button className="btn yellow" type="button" onClick={lookupImeiForOs} style={{ whiteSpace: 'nowrap' }}>Consultar IMEI</button>
+                </div>
+              </div>
+              <div>
+                <label>Tipo de aparelho</label>
+                <select value={osf.device_type} onChange={e => setOsf({ ...osf, device_type: e.target.value })}>
+                  <option value="celular">Celular</option>
+                  <option value="console">Console / videogame</option>
+                  <option value="computador">Computador / notebook</option>
+                  <option value="outro">Outro</option>
+                </select>
+              </div>
+              <div>
+                <label>Marca</label>
+                <input value={osf.brand} onChange={e => setOsf({ ...osf, brand: e.target.value })} placeholder="Preenchida pelo IMEI ou manual" />
+              </div>
+              <div>
+                <label>Modelo</label>
+                <input value={osf.model} onChange={e => setOsf({ ...osf, model: e.target.value })} placeholder="Preenchido pelo IMEI ou manual" />
+              </div>
+            </div>
+            <label>Problema informado pelo cliente</label>
+            <textarea value={osf.problem} onChange={e => setOsf({ ...osf, problem: e.target.value })} placeholder="Ex.: tela trincada, não liga..." rows={2} />
+            <label>Orçamento estimado (R$, opcional)</label>
+            <input type="number" step="0.01" value={osf.price_estimate} onChange={e => setOsf({ ...osf, price_estimate: e.target.value })} placeholder="Ex.: 350" />
+            {imeiOk && <p className="ok-msg">{imeiOk}</p>}
+            {imeiMsg && <p className="error">{imeiMsg}</p>}
+            <button className="btn" type="submit" style={{ marginTop: 16 }}>Abrir OS</button>
+          </form>
+
+          <h2 style={{ marginTop: 28 }}>Ordens de serviço</h2>
           <div className="filters">
             <input placeholder="Buscar por protocolo, cliente, telefone ou aparelho…" value={osSearch} onChange={e => setOsSearch(e.target.value)} style={{ flex: 2, minWidth: 220 }} />
             <select value={osStatus} onChange={e => setOsStatus(e.target.value)} style={{ width: 200 }}>
@@ -347,6 +446,47 @@ export default function Admin() {
               </div>
             </div>
           )}
+
+          <h2 style={{ marginTop: 28 }}>Pedidos de orçamento do site</h2>
+          <p style={{ color: 'var(--muted)' }}>Pedidos feitos pelo site público. Não são OS — quando o cliente trouxer o aparelho, abra a OS acima.</p>
+          {budgets.length === 0 ? <p>Nenhum pedido de orçamento.</p> : (
+            <table>
+              <thead><tr><th>Cliente</th><th>Aparelho</th><th>Problema</th><th>Status</th></tr></thead>
+              <tbody>
+                {budgets.map(b => (
+                  <tr key={b.id}>
+                    <td>{b.name}<br /><small style={{ color: 'var(--muted)' }}>{b.phone}</small></td>
+                    <td>{b.brand} {b.model} ({b.device_type})</td>
+                    <td>{b.problem}</td>
+                    <td>
+                      <select value={b.status} onChange={e => setBudgetStatus(b.id, e.target.value)}>
+                        <option value="novo">Novo</option>
+                        <option value="respondido">Respondido</option>
+                        <option value="convertido">Convertido em OS</option>
+                        <option value="arquivado">Arquivado</option>
+                      </select>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
+          <h2 style={{ marginTop: 28 }}>Base TAC (consulta de IMEI)</h2>
+          <div className="card">
+            <p>
+              {tac ? (
+                <><strong>{tac.total.toLocaleString('pt-BR')} TACs</strong> na base local —{' '}
+                {Object.entries(tac.by_source).map(([s, n]) => `${s === 'osmocom' ? 'Osmocom' : s === 'moazeb' ? 'MoazEb' : s}: ${Number(n).toLocaleString('pt-BR')}`).join(' · ')}
+                {tac.fourzerotwo_configured ? ' · Fallback FourZeroTwo configurado.' : ' · Fallback FourZeroTwo não configurado (só base local).'}</>
+              ) : 'Carregando base TAC…'}
+            </p>
+            <p style={{ color: 'var(--muted)', fontSize: '.9rem' }}>
+              Fontes: Osmocom TAC Database (CC-BY-SA 3.0) e MoazEb tac-database (MIT).
+              A base completa (~290 mil TACs) pode ser importada com o botão abaixo.
+            </p>
+            <div><button className="btn ghost" onClick={importTac}>Importar base TAC completa</button></div>
+          </div>
         </>
       )}
 

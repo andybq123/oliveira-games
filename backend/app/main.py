@@ -1,20 +1,23 @@
-"""Oliveira Games API — FastAPI (v2).
+"""Oliveira Games API — FastAPI (v3).
 
-Public: categories, products, orders (WhatsApp / Mercado Pago), OS lookup, health.
+Public: categories, products, orders (WhatsApp / Mercado Pago), OS lookup,
+budget requests (pedido de orçamento — NÃO abre OS).
 Agent: POST /api/agent/intake (+ /intake-json) with X-Agent-Key.
-Admin: JWT login + CRUD products/categories/customers/OS/sales + stats.
+Admin: JWT login + CRUD products/categories/customers/OS/sales + stats
++ IMEI/TAC lookup (offline Osmocom/MoazEb, fallback FourZeroTwo opcional).
 """
 import logging
 import os
 import re
 import shutil
+import threading
 import urllib.parse
 import uuid
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import httpx
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -24,8 +27,10 @@ from sqlalchemy.orm import Session
 from .auth import create_token, ensure_admin, get_current_admin, hash_password, verify_password
 from .database import Base, SessionLocal, engine, get_db
 from .evolution import configured as evo_configured, os_created_message, os_ready_message, send_text
-from .models import (AdminUser, Category, Customer, Notification, Order, OS_LABELS,
-                     OS_TIMELINE, OSHistory, Product, ProductStatus, Sale, ServiceOrder)
+from .fourzerotwo import configured as fzt_configured
+from .imei import ImeiError, MANUAL_FILL_MESSAGE, TacNotFound, decode_imei, lookup_local
+from .models import (AdminUser, BudgetRequest, Category, Customer, Notification, Order, OS_LABELS,
+                     OS_TIMELINE, OSHistory, Product, ProductStatus, Sale, ServiceOrder, TacDevice)
 from .seed import LEGACY_MAP, seed as seed_products, slugify
 
 log = logging.getLogger("oliveira")
@@ -42,7 +47,7 @@ PRODUCT_PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
 MAX_PHOTO_BYTES = 5 * 1024 * 1024
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
-app = FastAPI(title="Oliveira Games API", version="2.0.0")
+app = FastAPI(title="Oliveira Games API", version="3.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.mount("/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
 
@@ -266,12 +271,28 @@ class IntakeJson(BaseModel):
     created_by: str = "agente_muse"
 
 
+class BudgetRequestIn(BaseModel):
+    """Pedido de orçamento do site público — NÃO abre OS."""
+    name: str
+    phone: str
+    device_type: str = "celular"
+    brand: str = ""
+    model: str = ""
+    problem: str = ""
+
+
+class BudgetStatusIn(BaseModel):
+    status: str  # novo | respondido | convertido | arquivado
+
+
 # ---------- public ----------
 @app.get("/api/health")
-def health():
-    return {"ok": True, "service": "oliveira-games", "version": "2.0.0",
+def health(db: Session = Depends(get_db)):
+    return {"ok": True, "service": "oliveira-games", "version": "3.0.0",
             "evolution_configured": evo_configured(),
-            "mercadopago_configured": bool(MP_ACCESS_TOKEN)}
+            "mercadopago_configured": bool(MP_ACCESS_TOKEN),
+            "tac_devices": db.query(TacDevice).count(),
+            "fourzerotwo_configured": fzt_configured()}
 
 
 @app.get("/api/categories")
@@ -364,6 +385,27 @@ def lookup_os(protocolo: str, db: Session = Depends(get_db)):
     return os_public(os_)
 
 
+# ---------- public: pedido de orçamento (NÃO abre OS) ----------
+@app.post("/api/budget-requests", status_code=201)
+def create_budget_request(body: BudgetRequestIn, db: Session = Depends(get_db)):
+    """Pedido de orçamento do site público. O cliente NÃO abre OS por aqui:
+    a loja avalia o pedido e, se o cliente trouxer o aparelho, abre a OS
+    (admin/agente) e envia o protocolo por WhatsApp."""
+    if not body.name.strip() or not digits(body.phone):
+        raise HTTPException(400, "Informe nome e telefone/WhatsApp.")
+    br = BudgetRequest(name=body.name.strip(), phone=digits(body.phone),
+                       device_type=body.device_type or "celular",
+                       brand=body.brand or "", model=body.model or "",
+                       problem=body.problem or "")
+    db.add(br)
+    db.commit()
+    db.refresh(br)
+    return {"id": br.id, "status": br.status,
+            "message": "Pedido de orçamento registrado. A loja retorna no seu WhatsApp.",
+            "whatsapp_url": f"https://wa.me/{WHATSAPP_NUMBER}?text=" + urllib.parse.quote(
+                f"Olá! Meu nome é {br.name} e quero um orçamento: {br.brand} {br.model} — {br.problem}")}
+
+
 # ---------- agent intake ----------
 def _check_agent_key(request: Request):
     if not AGENT_API_KEY:
@@ -376,6 +418,17 @@ def _create_os_from_intake(db: Session, data: dict, photos: list[str], created_b
     phone = digits(data["customer_phone"])
     if not data.get("customer_name") or not phone or not data.get("problem"):
         raise HTTPException(400, "customer_name, customer_phone e problem são obrigatórios")
+    # IMEI: se informado e marca/modelo vazios, preenche pela base TAC local.
+    # Sem custo e sem travar: se o TAC for desconhecido, mantém os valores
+    # informados (o agente pode ter passado marca/modelo manualmente).
+    imei = (data.get("serial_imei") or "").strip()
+    if imei and not data.get("brand") and not data.get("model"):
+        try:
+            found = lookup_local(db, imei)
+            if found:
+                data["brand"], data["model"] = found["brand"], found["model"]
+        except Exception:  # noqa: BLE001 - IMEI inválido aqui não bloqueia a OS
+            log.info("intake: IMEI %s não decodificado localmente", imei[:8])
     customer = db.query(Customer).filter(Customer.phone == phone).first()
     if not customer:
         customer = Customer(name=data["customer_name"], phone=phone,
@@ -857,8 +910,19 @@ def admin_create_os(body: OSIn, admin: AdminUser = Depends(get_current_admin),
             db.commit()
             db.refresh(customer)
     protocol = next_protocol(db)
+    # IMEI: se informado e marca/modelo vazios, preenche pela base TAC local
+    # (offline) e, só se o TAC for desconhecido e houver chave, FourZeroTwo.
+    imei = (body.serial_imei or "").strip()
+    brand, model = body.brand, body.model
+    if imei and not brand and not model:
+        try:
+            found = decode_imei(db, imei, allow_remote=True)
+            brand, model = found["brand"], found["model"]
+        except (ImeiError, TacNotFound) as exc:
+            log.info("admin OS: IMEI %s não decodificado (%s); preencher manualmente",
+                     imei[:8], exc)
     os_ = ServiceOrder(protocol=protocol, customer_id=customer.id, device_type=body.device_type,
-                       brand=body.brand, model=body.model, serial_imei=body.serial_imei,
+                       brand=brand, model=model, serial_imei=body.serial_imei,
                        problem=body.problem, diagnosis=body.diagnosis, status=body.status,
                        price_estimate=body.price_estimate, price_final=body.price_final,
                        created_by=body.created_by, notes=body.notes)
@@ -911,6 +975,127 @@ def admin_os_ready(oid: int, admin: AdminUser = Depends(get_current_admin),
                os_ready_message(os_.customer.name.split()[0], os_.protocol, os_.model or os_.device_type, SITE_URL))
     db.refresh(os_)
     return os_public(os_)
+
+
+# ---------- admin: IMEI / base TAC (offline) ----------
+def _require_admin_or_agent(request: Request, db: Session) -> str:
+    """Aceita JWT de admin OU X-Agent-Key (para o agente Muse no celular)."""
+    key = request.headers.get("X-Agent-Key") or ""
+    if AGENT_API_KEY and key and key == AGENT_API_KEY:
+        return "agente_muse"
+    creds = request.headers.get("Authorization") or ""
+    if creds.startswith("Bearer "):
+        from .auth import JWT_ALGORITHM, JWT_SECRET
+        import jwt as _jwt
+        try:
+            payload = _jwt.decode(creds[7:], JWT_SECRET, algorithms=[JWT_ALGORITHM])
+            user = db.query(AdminUser).filter(AdminUser.email == payload.get("sub")).first()
+            if user:
+                return user.email
+        except Exception:
+            pass
+    raise HTTPException(401, "Autenticação necessária (login da loja ou X-Agent-Key)")
+
+
+@app.get("/api/admin/imei/lookup")
+def imei_lookup(imei: str, request: Request, db: Session = Depends(get_db)):
+    """Decodifica um IMEI (admin/agente apenas — NÃO é público).
+    Ordem: base TAC local (Osmocom -> MoazEb) -> FourZeroTwo (se configurado).
+    400 = IMEI inválido; 404 = TAC desconhecido, preencher manualmente."""
+    _require_admin_or_agent(request, db)
+    try:
+        found = decode_imei(db, imei, allow_remote=True)
+    except ImeiError as exc:
+        raise HTTPException(400, str(exc))
+    except TacNotFound:
+        raise HTTPException(404, {"detail": MANUAL_FILL_MESSAGE, "manual_fill": True})
+    return {**found, "manual_fill": False}
+
+
+@app.get("/api/admin/tac/status")
+def tac_status(admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    counts = dict(db.query(TacDevice.source, func.count()).group_by(TacDevice.source).all())
+    return {"total": db.query(TacDevice).count(),
+            "by_source": counts,
+            "fourzerotwo_configured": fzt_configured(),
+            "sources": {
+                "osmocom": "Osmocom TAC Database — CC-BY-SA 3.0 — https://tacdb.osmocom.org/",
+                "moazeb": "MoazEb tac-database — MIT — https://github.com/MoazEb/tac-database",
+                "fourzerotwo": "FourZeroTwo IMEI decoder (fallback opcional) — 3 grátis/dia, depois US$ 0,012/consulta",
+            }}
+
+
+_tac_import_job: dict = {"running": False, "last": None, "error": None}
+_tac_import_lock = threading.Lock()
+
+
+def _run_tac_import():
+    from scripts.import_tac import import_tac_files
+    db = SessionLocal()
+    try:
+        stats = import_tac_files(db, "/tmp/oliveira-tac-import/osmocom.csv",
+                                 "/tmp/oliveira-tac-import/moazeb.csv")
+        _tac_import_job["last"] = stats
+    except Exception as exc:  # noqa: BLE001 - erro fica registrado no status
+        _tac_import_job["error"] = str(exc)
+        log.error("importação TAC falhou: %s", exc)
+    finally:
+        db.close()
+        with _tac_import_lock:
+            _tac_import_job["running"] = False
+
+
+@app.post("/api/admin/tac/import")
+def tac_import(background: BackgroundTasks, admin: AdminUser = Depends(get_current_admin)):
+    """Importa a base TAC completa (~290 mil TACs) em segundo plano.
+    Baixa Osmocom + MoazEb e faz upsert. Acompanhe em GET /api/admin/tac/status."""
+    with _tac_import_lock:
+        if _tac_import_job["running"]:
+            return {"ok": False, "message": "Importação já em andamento."}
+        _tac_import_job.update({"running": True, "last": None, "error": None})
+    import os as _os
+    _os.makedirs("/tmp/oliveira-tac-import", exist_ok=True)
+    from scripts.import_tac import MOAZEB_URL, OSMOCOM_URLS, download
+    try:
+        download(OSMOCOM_URLS, Path("/tmp/oliveira-tac-import/osmocom.csv"))
+        download(MOAZEB_URL, Path("/tmp/oliveira-tac-import/moazeb.csv"))
+    except Exception as exc:
+        with _tac_import_lock:
+            _tac_import_job.update({"running": False, "error": str(exc)})
+        raise HTTPException(502, f"Falha ao baixar as bases TAC: {exc}")
+    background.add_task(_run_tac_import)
+    return {"ok": True, "message": "Importação da base TAC iniciada em segundo plano."}
+
+
+@app.get("/api/admin/tac/import-status")
+def tac_import_status(admin: AdminUser = Depends(get_current_admin)):
+    return dict(_tac_import_job)
+
+
+# ---------- admin: pedidos de orçamento ----------
+@app.get("/api/admin/budget-requests")
+def admin_budget_requests(status: str = "", admin: AdminUser = Depends(get_current_admin),
+                          db: Session = Depends(get_db)):
+    q = db.query(BudgetRequest)
+    if status:
+        q = q.filter(BudgetRequest.status == status)
+    return [{"id": b.id, "name": b.name, "phone": b.phone, "device_type": b.device_type,
+             "brand": b.brand, "model": b.model, "problem": b.problem, "status": b.status,
+             "created_at": b.created_at.isoformat() if b.created_at else None}
+            for b in q.order_by(BudgetRequest.created_at.desc()).all()]
+
+
+@app.patch("/api/admin/budget-requests/{bid}")
+def admin_budget_update(bid: int, body: BudgetStatusIn, admin: AdminUser = Depends(get_current_admin),
+                        db: Session = Depends(get_db)):
+    b = db.query(BudgetRequest).filter(BudgetRequest.id == bid).first()
+    if not b:
+        raise HTTPException(404, "Pedido de orçamento não encontrado")
+    if body.status not in ("novo", "respondido", "convertido", "arquivado"):
+        raise HTTPException(400, "Status inválido")
+    b.status = body.status
+    db.commit()
+    return {"ok": True, "id": b.id, "status": b.status}
 
 
 @app.get("/api/admin/notifications")

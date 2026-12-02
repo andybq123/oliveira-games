@@ -13,8 +13,11 @@ export const API = '';
 export const WA_NUMBER = '5547991794545';
 export const waLink = (msg: string) => `https://wa.me/${WA_NUMBER}?text=${encodeURIComponent(msg)}`;
 
-/** Logo oficial da loja (site Wix). Link remoto — nenhum binário commitado. */
-export const LOGO_URL =
+/** Logo oficial da loja — PNG sem fundo em frontend/public/logo.png.
+ * Servida localmente em /logo.png (o build do Vite copia public/ para o dist).
+ * LOGO_URL_REMOTE é só o fallback documentado caso o arquivo local falte. */
+export const LOGO_URL = '/logo.png';
+export const LOGO_URL_REMOTE =
   'https://static.wixstatic.com/media/75b4df_5977ab2783064424b7cf120b71edfb36~mv2.jpeg/v1/fill/w_519,h_210,al_c,q_80,usm_0.66_1.00_0.01,enc_avif,quality_auto/75b4df_5977ab2783064424b7cf120b71edfb36~mv2.jpeg';
 
 export const STORE = {
@@ -79,4 +82,33 @@ export async function fetchProducts(params: Record<string, string> = {}): Promis
 export function authHeaders(): Record<string, string> {
   const t = localStorage.getItem('og_token');
   return t ? { Authorization: `Bearer ${t}`, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
+}
+
+export interface ImeiLookup {
+  tac: string; brand: string; model: string; specs: string; source: string; manual_fill: boolean;
+}
+
+/** Decodifica um IMEI (admin/agente). 404 => TAC desconhecido, preencher manualmente. */
+export async function lookupImei(imei: string): Promise<ImeiLookup> {
+  const r = await fetch(`/api/admin/imei/lookup?imei=${encodeURIComponent(imei)}`, { headers: authHeaders() });
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 404) {
+    const err = new Error((data.detail && data.detail.detail) || data.detail || 'Aparelho não encontrado pelo IMEI — preencha marca e modelo manualmente.') as Error & { manualFill?: boolean };
+    err.manualFill = true;
+    throw err;
+  }
+  if (!r.ok) throw new Error(data.detail || 'Falha ao consultar o IMEI.');
+  return data as ImeiLookup;
+}
+
+/** Tema claro/escuro: 'light' | 'dark' | '' (sistema). */
+export type Theme = 'light' | 'dark';
+export function initialTheme(): Theme {
+  const saved = localStorage.getItem('og-theme');
+  if (saved === 'light' || saved === 'dark') return saved;
+  return window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+}
+export function applyTheme(theme: Theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  localStorage.setItem('og-theme', theme);
 }

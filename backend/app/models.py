@@ -201,3 +201,38 @@ class AdminUser(Base):
     password_hash = Column(String(255), nullable=False)  # pbkdf2: salt$hash
     name = Column(String(255), default="Admin")
     created_at = Column(DateTime, default=now)
+
+
+class TacDevice(Base):
+    """One TAC (first 8 digits of an IMEI) -> device identity (v3, offline).
+
+    Sources: Osmocom TAC Database (CC-BY-SA 3.0, priority on conflicts) and
+    MoazEb tac-database (MIT). Populated from backend/data/tac_seed.csv on
+    startup (seed) and fully via scripts/import_tac.py (admin import).
+    """
+    __tablename__ = "tac_devices"
+    tac = Column(String(8), primary_key=True, index=True)  # 8 digits
+    brand = Column(String(80), nullable=False, index=True)
+    model = Column(String(255), nullable=False, default="")
+    specs = Column(String(500), default="")
+    source = Column(String(20), nullable=False, default="osmocom")  # osmocom | moazeb | fourzerotwo
+    updated_at = Column(DateTime, default=now, onupdate=now)
+
+
+class BudgetRequest(Base):
+    """Pedido de orçamento feito pelo site público (v3).
+
+    NÃO é uma OS: o cliente não abre OS. A loja avalia o pedido e, se o
+    cliente trouxer o aparelho, abre a OS (admin/agente) e envia o protocolo.
+    """
+    __tablename__ = "budget_requests"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(255), nullable=False)
+    phone = Column(String(40), nullable=False, index=True)
+    device_type = Column(String(40), default="celular")  # celular | console | computador | outro
+    brand = Column(String(80), default="")
+    model = Column(String(255), default="")
+    problem = Column(Text, default="")
+    status = Column(String(30), default="novo", index=True)  # novo | respondido | convertido | arquivado
+    created_at = Column(DateTime, default=now)
+    updated_at = Column(DateTime, default=now, onupdate=now)

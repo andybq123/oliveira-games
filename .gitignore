@@ -1,5 +1,7 @@
 .env
 data/
+!backend/data/
+!backend/data/tac_seed.csv
 uploads/*
 !uploads/.gitkeep
 backend/__pycache__/

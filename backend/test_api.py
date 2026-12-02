@@ -265,3 +265,158 @@ def test_os_status_history():
     assert [x["to_status"] for x in pub["history"]] == ["recebido", "em_analise"]
     assert "Testado na bancada" in str(pub["history"])
 
+
+# ---------- v3: IMEI / TAC offline ----------
+from app.imei import luhn_check_digit, merge_tac_maps  # noqa: E402
+
+
+def _imei_for_tac(tac: str) -> str:
+    """Monta um IMEI válido (Luhn) para um TAC: TAC + serial 123456 + dígito."""
+    first14 = tac + "123456"
+    return first14 + luhn_check_digit(first14)
+
+
+def test_imei_luhn_validation():
+    from app.imei import validate_imei, ImeiError
+    # IMEI de exemplo da documentação FourZeroTwo — dígito 9 confere
+    assert validate_imei("356938035643809") == "356938035643809"
+    with pytest.raises(ImeiError):
+        validate_imei("356938035643800")  # dígito verificador errado
+    with pytest.raises(ImeiError):
+        validate_imei("12345")  # curto demais
+    with pytest.raises(ImeiError):
+        validate_imei("35693803564380")  # 14 dígitos (IMEISV) não aceito
+
+
+def test_tac_lookup_from_seed():
+    h = _login()
+    # TAC real do seed (MoazEb): iPhone Air 2025
+    imei = _imei_for_tac("35001019")
+    r = client.get("/api/admin/imei/lookup", headers=h, params={"imei": imei})
+    assert r.status_code == 200, r.text
+    assert r.json()["brand"] == "Apple" and r.json()["model"] == "iPhone Air"
+    assert r.json()["source"] == "moazeb" and r.json()["manual_fill"] is False
+    # TAC real do seed (Osmocom): iPhone 3GS
+    r = client.get("/api/admin/imei/lookup", headers=h, params={"imei": _imei_for_tac("01194800")})
+    assert r.status_code == 200, r.text
+    assert r.json()["brand"] == "Apple" and r.json()["model"] == "iPhone 3GS"
+    assert r.json()["source"] == "osmocom"
+
+
+def test_tac_lookup_moazeb_exclusive_iphone14_pro_max():
+    # Caso real: TAC 35446659 = Apple iPhone 14 Pro Max, A2894, 2022.
+    # Existe SÓ no MoazEb (não está na Osmocom) — a consulta tem que cair
+    # para o MoazEb quando a Osmocom não tem o TAC. (Só o TAC é usado aqui;
+    # nenhum IMEI completo aparece em arquivo, comentário ou log.)
+    h = _login()
+    r = client.get("/api/admin/imei/lookup", headers=h, params={"imei": _imei_for_tac("35446659")})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["brand"] == "Apple" and data["model"] == "iPhone 14 Pro Max"
+    assert data["source"] == "moazeb" and data["manual_fill"] is False
+    assert "A2894" in data["specs"] and "2022" in data["specs"]
+
+
+def test_tac_lookup_miss_manual_fill():
+    h = _login()
+    r = client.get("/api/admin/imei/lookup", headers=h, params={"imei": _imei_for_tac("99999999")})
+    assert r.status_code == 404, r.text
+    assert r.json()["detail"]["manual_fill"] is True
+    assert "manualmente" in r.json()["detail"]["detail"]
+    # IMEI inválido dá 400, não 404
+    r = client.get("/api/admin/imei/lookup", headers=h, params={"imei": "123"})
+    assert r.status_code == 400
+    # sem login nem chave de agente, o lookup é negado (não é público)
+    assert client.get("/api/admin/imei/lookup", params={"imei": _imei_for_tac("35001019")}).status_code == 401
+
+
+def test_osmocom_priority_on_conflict():
+    # TAC 35174605: Osmocom diz Samsung GALAXY Nexus; MoazEb diz GOOGLE.
+    # O seed e o merge devem trazer a versão Osmocom.
+    h = _login()
+    r = client.get("/api/admin/imei/lookup", headers=h, params={"imei": _imei_for_tac("35174605")})
+    assert r.status_code == 200, r.text
+    assert r.json()["brand"] == "Samsung" and r.json()["source"] == "osmocom"
+    merged = merge_tac_maps({"35174605": ("Samsung", "GALAXY Nexus", "")},
+                            {"35174605": ("GOOGLE", "GOOGLE NEXUS", "x")})
+    assert merged["35174605"][0] == "Samsung"
+
+
+def test_tac_status_counts():
+    h = _login()
+    r = client.get("/api/admin/tac/status", headers=h)
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["total"] >= 4000
+    assert data["by_source"].get("osmocom", 0) > 2000
+    assert data["by_source"].get("moazeb", 0) > 2000
+    assert data["fourzerotwo_configured"] is False  # sem chave no teste
+
+
+def test_public_cannot_create_os():
+    # Não existe endpoint público de criação de OS (v3): 404.
+    r = client.post("/api/os", json={"customer_name": "X", "customer_phone": "47999990000",
+                                     "device_type": "celular", "problem": "tela"})
+    assert r.status_code == 404
+    # admin sem token também não cria
+    r = client.post("/api/admin/os", json={"customer_name": "X", "customer_phone": "47999990000",
+                                           "device_type": "celular", "problem": "tela"})
+    assert r.status_code == 401
+
+
+def test_budget_request_does_not_open_os():
+    before = client.get("/api/admin/os", headers=_login()).json()
+    r = client.post("/api/budget-requests", json={
+        "name": "Rita", "phone": "(47) 98888-1111", "device_type": "celular",
+        "brand": "Samsung", "model": "Galaxy A54", "problem": "Tela trincada"})
+    assert r.status_code == 201, r.text
+    assert r.json()["status"] == "novo"
+    assert r.json()["whatsapp_url"].startswith("https://wa.me/5547991794545")
+    # nenhuma OS foi criada
+    after = client.get("/api/admin/os", headers=_login()).json()
+    assert len(after) == len(before)
+    # a loja vê o pedido no admin e pode mudar o status
+    h = _login()
+    items = client.get("/api/admin/budget-requests", headers=h).json()
+    assert len(items) == 1 and items[0]["name"] == "Rita"
+    r = client.patch(f"/api/admin/budget-requests/{items[0]['id']}", headers=h,
+                     json={"status": "respondido"})
+    assert r.status_code == 200 and r.json()["status"] == "respondido"
+
+
+def test_agent_intake_autofills_from_imei():
+    # intake com IMEI e sem marca/modelo: preenche pela base TAC local
+    r = client.post("/api/agent/intake-json",
+                    headers={"X-Agent-Key": "test-agent-key"},
+                    json={"customer_name": "Lia", "customer_phone": "47988881111",
+                          "device_type": "celular",
+                          "serial_imei": _imei_for_tac("35001019"),
+                          "problem": "Não liga"})
+    assert r.status_code in (200, 201), r.text
+    h = _login()
+    detail = client.get(f"/api/admin/os/{r.json()['os_id']}", headers=h).json()
+    assert detail["brand"] == "Apple" and detail["model"] == "iPhone Air"
+
+
+def test_import_tac_dry_run_on_sample(tmp_path):
+    from scripts.import_tac import import_tac_files
+    osm = tmp_path / "osmocom.csv"
+    osm.write_text("Osmocom TAC database\ntac,name,name,contributor,comment,gsmarena,gsmarena,aka\n"
+                   "35174605,Samsung,GALAXY Nexus,x,,,,,\n", encoding="utf-8")
+    moa = tmp_path / "moazeb.csv"
+    moa.write_text("Brand,TAC,SPECS\nGOOGLE,35174605,\"GOOGLE GALAXY NEXUS, Samsung GT-I9250M\"\n"
+                   "APPLE,35001019,\"APPLE IPHONE AIR, N/A, A3518, 2025\"\n", encoding="utf-8")
+    from app.database import SessionLocal
+    db = SessionLocal()
+    try:
+        stats = import_tac_files(db, str(osm), str(moa), dry_run=True)
+        assert stats["osmocom"] == 1 and stats["moazeb"] == 2 and stats["merged"] == 2
+        # import real num banco de teste: Osmocom vence o conflito
+        stats = import_tac_files(db, str(osm), str(moa))
+        assert stats["imported"] == 2
+        row = client.get("/api/admin/imei/lookup", headers=_login(),
+                         params={"imei": _imei_for_tac("35174605")}).json()
+        assert row["brand"] == "Samsung"
+    finally:
+        db.close()
+

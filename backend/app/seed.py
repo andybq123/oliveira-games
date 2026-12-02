@@ -8,7 +8,18 @@ v2 taxonomy:
   Áudio > Caixas de som, Fones, Outros
 """
 from .database import SessionLocal, engine, Base
-from .models import Category, Product
+from .models import Category, Product, TacDevice
+
+# O seed TAC mora em backend/data/tac_seed.csv no repo. No Docker, o volume
+# ./data:/app/backend/data esconde esse arquivo — o Dockerfile também o copia
+# para backend/app/tac_seed.csv, que é o segundo caminho procurado.
+TAC_SEED_CANDIDATES = [
+    "backend/data/tac_seed.csv",
+    "data/tac_seed.csv",
+    "app/tac_seed.csv",
+    "/app/backend/data/tac_seed.csv",
+    "/app/backend/app/tac_seed.csv",
+]
 
 # (name, slug, parent_slug or None)
 CATEGORIES = [
@@ -108,6 +119,35 @@ def seed_categories(db) -> dict:
     return by_slug
 
 
+def seed_tac(db=None):
+    """Carrega o seed TAC (backend/data/tac_seed.csv, ~4,8 mil TACs reais)
+    quando a tabela tac_devices está vazia. A base completa (~290 mil)
+    vem depois via scripts/import_tac.py (admin)."""
+    import csv
+    import os
+    db = db or SessionLocal()
+    if db.query(TacDevice).count() > 0:
+        return 0
+    path = next((p for p in TAC_SEED_CANDIDATES if os.path.exists(p)), None)
+    if not path:
+        print("seed_tac: tac_seed.csv não encontrado; base TAC vazia (importe pelo admin)")
+        return 0
+    created = 0
+    with open(path, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            tac = (row.get("tac") or "").strip()
+            if len(tac) != 8 or not tac.isdigit():
+                continue
+            db.add(TacDevice(tac=tac, brand=row.get("brand", "").strip(),
+                             model=row.get("model", "").strip(),
+                             specs=(row.get("specs") or "")[:500],
+                             source=row.get("source", "moazeb").strip() or "moazeb"))
+            created += 1
+    db.commit()
+    print(f"seed_tac: {created} TACs carregados de {path}")
+    return created
+
+
 def seed(db=None):
     db = db or SessionLocal()
     cats = seed_categories(db)
@@ -133,9 +173,11 @@ def seed(db=None):
             p.category_id = cats[sub].id if sub in cats else cats[cat].id
     db.commit()
     print(f"seed: {created} produtos criados ({len(PRODUCTS)} no catálogo)")
+    seed_tac(db)
     return created
 
 
 if __name__ == "__main__":
     Base.metadata.create_all(bind=engine)
     seed()
+    seed_tac()

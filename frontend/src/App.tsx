@@ -1,24 +1,52 @@
+import { useState } from 'react'
 import { Link, Route, Routes } from 'react-router-dom'
 import Home from './pages/Home'
 import ProductPage from './pages/ProductPage'
 import Assistencia from './pages/Assistencia'
 import Acompanhar from './pages/Acompanhar'
 import Admin from './pages/Admin'
-import { LOGO_URL, STORE, waLink } from './api'
+import { LOGO_URL, LOGO_URL_REMOTE, STORE, applyTheme, initialTheme, waLink, type Theme } from './api'
+
+/** Logo sem fundo (PNG local). Se o arquivo local falhar, tenta a URL do Wix;
+ * se essa também falhar, mostra a marca em texto — nunca uma imagem quebrada. */
+export function Logo({ className }: { className?: string }) {
+  const [src, setSrc] = useState(LOGO_URL)
+  const [failed, setFailed] = useState(false)
+  if (failed) {
+    return <span className="logo"><span>OLIVEIRA</span>&nbsp;<b>GAMES</b></span>
+  }
+  return (
+    <img
+      src={src}
+      alt="Oliveira Games e Telefonia"
+      className={className || 'logo-img'}
+      onError={() => { if (src === LOGO_URL) setSrc(LOGO_URL_REMOTE); else setFailed(true) }}
+    />
+  )
+}
 
 export default function App() {
+  const [theme, setTheme] = useState<Theme>(() => initialTheme())
+  const toggleTheme = () => {
+    const next: Theme = theme === 'dark' ? 'light' : 'dark'
+    setTheme(next)
+    applyTheme(next)
+  }
   return (
     <>
       <header>
         <nav className="nav">
           <Link to="/" className="logo" aria-label="Oliveira Games — início">
-            <img src={LOGO_URL} alt="Oliveira Games e Telefonia" className="logo-img" />
+            <Logo />
           </Link>
           <Link to="/">Loja</Link>
           <Link to="/assistencia">Assistência</Link>
           <Link to="/acompanhar" className="btn yellow os-nav-btn">🔎 Acompanhar minha OS</Link>
           <Link to="/admin">Área da loja</Link>
           <span className="spacer" />
+          <button className="theme-toggle" onClick={toggleTheme} aria-label="Alternar tema claro e escuro">
+            {theme === 'dark' ? '☀️ Claro' : '🌙 Escuro'}
+          </button>
           <a className="btn" href={waLink('Olá! Vim pelo site da Oliveira Games.')} target="_blank" rel="noreferrer">WhatsApp {STORE.whatsapp}</a>
         </nav>
       </header>
@@ -32,7 +60,7 @@ export default function App() {
       <footer>
         <div className="container footer-grid">
           <div>
-            <img src={LOGO_URL} alt="Oliveira Games e Telefonia" className="logo-img footer-logo" />
+            <Logo className="logo-img footer-logo" />
             <p>Loja de games e assistência técnica em Brusque/SC. {STORE.since}.</p>
           </div>
           <div>
