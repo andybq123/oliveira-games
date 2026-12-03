@@ -6,7 +6,8 @@
 #   # ou, sem argumentos, o script PERGUNTA o domínio durante a instalação.
 #
 # O que ele faz (idempotente — pode rodar de novo para atualizar):
-#   1. Instala Docker + Docker Compose (plugin), git, curl e openssl (Ubuntu/Debian).
+#   1. Instala Docker + Docker Compose (plugin) pelo repositório OFICIAL do
+#      Docker, git, curl e openssl (Ubuntu/Debian).
 #   2. Baixa/atualiza o código em /opt/oliveira-games (git clone ou git pull).
 #   3. Cria o .env com o domínio informado, JWT_SECRET e AGENT_API_KEY
 #      aleatórios e o primeiro admin (usuário `admin` + senha aleatória forte).
@@ -63,16 +64,118 @@ echo ""
 echo "== Oliveira Games — instalação em $INSTALL_DIR =="
 echo "== Domínio: $DOMAIN"
 
-# --- 2. dependências (Ubuntu/Debian) ---
+# --- 2. Docker + Docker Compose (repositório OFICIAL do Docker) ---
+# O pacote docker-compose-plugin NÃO existe nos repositórios do Ubuntu —
+# só no repositório oficial do Docker. Instalar `docker.io
+# docker-compose-plugin` direto do Ubuntu quebra com:
+#   E: Unable to locate package docker-compose-plugin
+# Por isso o Docker vem do repositório oficial (docs.docker.com).
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq git curl openssl ca-certificates >/dev/null
-if ! command -v docker >/dev/null 2>&1; then
-  echo "== Instalando Docker..."
-  apt-get install -y -qq docker.io docker-compose-plugin >/dev/null
+
+# Detecta SO e codename (ex.: ubuntu/noble, ubuntu/jammy, debian/bookworm).
+OS_ID="$(. /etc/os-release && printf '%s' "${ID:-}")"
+OS_CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-}")"
+if [ -z "$OS_CODENAME" ]; then
+  OS_CODENAME="$(lsb_release -cs 2>/dev/null || true)"
+fi
+case "$OS_ID" in
+  ubuntu|debian) ;;
+  *)
+    echo "ERRO: este instalador só suporta Ubuntu ou Debian (detectado: '${OS_ID:-desconhecido}')." >&2
+    echo "Instale o Docker manualmente e rode o instalador de novo: https://docs.docker.com/engine/install/" >&2
+    exit 1 ;;
+esac
+if [ -z "$OS_CODENAME" ]; then
+  echo "ERRO: não consegui detectar o codename da distribuição (ex.: noble, jammy, bookworm)." >&2
+  echo "Instale o Docker manualmente e rode o instalador de novo: https://docs.docker.com/engine/install/" >&2
+  exit 1
+fi
+
+compose_ok() { docker compose version >/dev/null 2>&1; }
+
+# apt-get update e instalações aqui são VISÍVEIS de propósito: se os
+# repositórios estiverem quebrados ou um pacote faltar, o erro aparece.
+echo "== Atualizando a lista de pacotes..."
+apt-get update
+apt-get install -y git curl openssl ca-certificates gnupg
+
+if command -v docker >/dev/null 2>&1 && compose_ok; then
+  echo "== Docker + Docker Compose já instalados — seguindo."
+else
+  if command -v docker >/dev/null 2>&1; then
+    echo "== Docker existe, mas o plugin Compose não — instalando o Compose..."
+  else
+    echo "== Instalando o Docker pelo repositório oficial..."
+  fi
+
+  # Repositório oficial do Docker (chave GPG + lista de pacotes).
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL "https://download.docker.com/linux/${OS_ID}/gpg" -o /etc/apt/keyrings/docker.asc \
+    || { echo "ERRO: não consegui baixar a chave GPG do Docker (https://download.docker.com/linux/${OS_ID}/gpg)." >&2
+         echo "Confira a internet/DNS da VPS e rode o instalador de novo." >&2; exit 1; }
+  chmod a+r /etc/apt/keyrings/docker.asc
+  printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\n' \
+    "$(dpkg --print-architecture)" "$OS_ID" "$OS_CODENAME" > /etc/apt/sources.list.d/docker.list
+
+  echo "== Atualizando a lista de pacotes (repositório do Docker)..."
+  apt-get update
+
+  echo "== Instalando Docker + Compose (saída visível — se falhar, o motivo aparece acima)..."
+  if command -v docker >/dev/null 2>&1; then
+    # Docker já existe (ex.: docker.io do Ubuntu): tenta só o plugin, sem
+    # trocar o engine que já funciona. Se o apt não conseguir, o binário
+    # standalone do Compose abaixo resolve sem mexer no Docker.
+    apt-get install -y docker-compose-plugin \
+      || echo "AVISO: não consegui instalar o plugin via apt — tentando o binário standalone do Compose..."
+  else
+    apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
+      || echo "AVISO: a instalação pelo repositório oficial falhou — tentando o binário standalone do Compose..."
+  fi
 fi
 systemctl enable --now docker >/dev/null 2>&1 || true
-docker compose version >/dev/null || { echo "ERRO: Docker Compose não disponível." >&2; exit 1; }
+
+# Fallback: binário standalone do Compose v2 (versão fixa e conhecida).
+# Cobre o caso em que o plugin não veio pelo apt (repositório indisponível,
+# docker.io antigo, etc.). Não serve sozinho: sem o engine do Docker, nada
+# feito — nesse caso o instalador aborta com instruções claras.
+if ! compose_ok; then
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "ERRO: o Docker não foi instalado." >&2
+    echo "Instale manualmente pelo repositório oficial e rode o instalador de novo:" >&2
+    echo "  https://docs.docker.com/engine/install/ubuntu/  (ou /debian/)" >&2
+    exit 1
+  fi
+  echo "== Plugin Compose ausente — baixando o binário standalone do Compose v2..."
+  COMPOSE_VERSION="v2.27.0"
+  COMPOSE_ARCH="$(uname -m)"
+  case "$COMPOSE_ARCH" in
+    x86_64) COMPOSE_ARCH="x86_64" ;;
+    aarch64|arm64) COMPOSE_ARCH="aarch64" ;;
+    *)
+      echo "ERRO: arquitetura '$COMPOSE_ARCH' sem binário standalone conhecido do Compose." >&2
+      echo "Instale o plugin manualmente: https://docs.docker.com/compose/install/standalone/" >&2
+      exit 1 ;;
+  esac
+  mkdir -p /usr/local/lib/docker/cli-plugins
+  if curl -fsSL "https://github.com/docker/compose/releases/download/${COMPOSE_VERSION}/docker-compose-linux-${COMPOSE_ARCH}" \
+      -o /usr/local/lib/docker/cli-plugins/docker-compose; then
+    chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+  else
+    echo "ERRO: não consegui baixar o Compose standalone do GitHub." >&2
+  fi
+fi
+
+if ! compose_ok; then
+  echo "ERRO: Docker Compose não disponível mesmo após as tentativas." >&2
+  echo "O que tentar manualmente:" >&2
+  echo "  1. docker compose version   # confere se o plugin Compose existe" >&2
+  echo "  2. Instale o Docker pelo repositório oficial: https://docs.docker.com/engine/install/ubuntu/" >&2
+  echo "  3. Ou baixe o binário standalone em https://github.com/docker/compose/releases" >&2
+  echo "     para /usr/local/lib/docker/cli-plugins/docker-compose (chmod +x)." >&2
+  echo "Depois rode o instalador de novo — ele reaproveita o que já instalou." >&2
+  exit 1
+fi
+echo "== Docker: $(docker --version) | Compose: $(docker compose version)"
 
 # --- 3. código ---
 if [ -d "$INSTALL_DIR/.git" ]; then

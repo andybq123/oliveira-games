@@ -21,7 +21,8 @@ sudo bash install-vps.sh
 
 O script pergunta o domínio (ex.: `oliveiragames.com.br`) e faz o resto:
 
-1. Instala Docker, Docker Compose (plugin), git, curl e openssl (se faltar).
+1. Instala Docker e Docker Compose (plugin) pelo **repositório oficial do
+   Docker**, mais git, curl e openssl (se faltar).
 2. Baixa o código para `/opt/oliveira-games` (ou atualiza, se já existir).
 3. Cria o `.env` com:
    - `DOMAIN` = o domínio informado; `SITE_URL=https://<domínio>`.
@@ -119,3 +120,26 @@ curl -s http://127.0.0.1/api/health  # a API responde?
 - **Instalação sem Docker na máquina de desenvolvimento:** o
   `docker-compose.yml` é só YAML-válido; o deploy real precisa de Docker
   na VPS (o instalador instala, se faltar).
+- **`E: Unable to locate package docker-compose-plugin`:** esse erro é
+  da versão antiga do instalador, que tentava instalar `docker.io
+  docker-compose-plugin` direto dos repositórios do Ubuntu. O pacote
+  `docker-compose-plugin` **não existe** nos repositórios do Ubuntu — só
+  no repositório oficial do Docker (`download.docker.com`). A versão
+  corrigida do `install-vps.sh` já resolve isso: ela adiciona o
+  repositório oficial do Docker (chave GPG em
+  `/etc/apt/keyrings/docker.asc`, lista em
+  `/etc/apt/sources.list.d/docker.list`) e instala `docker-ce`,
+  `docker-ce-cli`, `containerd.io`, `docker-buildx-plugin` e
+  `docker-compose-plugin` de lá. Se mesmo assim o plugin não vier, o
+  instalador baixa o binário standalone do Compose v2 para
+  `/usr/local/lib/docker/cli-plugins/docker-compose`. Para corrigir, é
+  só baixar a versão nova do instalador e rodar de novo — ele reaproveita
+  o que já instalou:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/andybq123/oliveira-games/main/install-vps.sh -o install-vps.sh
+  sudo bash install-vps.sh --domain oliveiragames.com.br
+  ```
+  Se o Docker já existe na VPS (ex.: `docker.io`) mas o Compose falta, o
+  instalador instala só o plugin, sem trocar o engine. A instalação do
+  Docker agora tem saída visível — se falhar de novo, o motivo aparece
+  na tela em vez de ser escondido.
