@@ -99,6 +99,21 @@ entre em `/admin` → aba **Conta** → “Alterar senha”, ou use
 sobrescreve a senha. Não existe auto-cadastro: novos usuários só são
 criados por um admin logado (aba **Usuários**).
 
+### Esqueci a senha do admin
+
+Na VPS, dentro da pasta do projeto, rode o script de recuperação — ele
+gera uma senha nova (sem caracteres ambíguos), atualiza o hash do `admin`
+direto no banco **sem apagar nenhum dado** e testa o login com a senha
+nova antes de dizer que deu certo:
+
+```bash
+cd /opt/oliveira-games
+sudo bash reset-admin.sh
+```
+
+A senha nova é impressa uma vez no final (e salva em `.admin-credentials`,
+chmod 600). Depois troque em `/admin` → aba **Conta** → “Alterar senha”.
+
 ## Deploy na VPS (Ubuntu) — instalação automática
 
 ```bash

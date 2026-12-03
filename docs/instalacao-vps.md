@@ -54,6 +54,24 @@ sudo bash install-vps.sh --domain oliveiragames.com.br --dir /opt/oliveira-games
 6. Cadastre os produtos: a instalação vem limpa, só com a tabela de
    serviços de assistência (14 serviços fixos com preços de exemplo).
 
+## Esqueci a senha do admin
+
+Na VPS, dentro da pasta do projeto, rode o script de recuperação. Ele
+gera uma senha nova (sem caracteres ambíguos), atualiza o hash do usuário
+`admin` direto no banco **sem apagar nenhum dado** (produtos, clientes,
+OS, vendas e caixa ficam intactos), atualiza `ADMIN_PASSWORD` no `.env` e
+em `.admin-credentials`, e testa o login com a senha nova:
+
+```bash
+cd /opt/oliveira-games
+sudo bash reset-admin.sh
+```
+
+A senha nova é impressa uma vez no final. Depois troque em
+Área da loja → Conta → Alterar senha. O script falha com mensagem clara
+se o container da api não estiver rodando — suba o site primeiro
+(`docker compose up -d`).
+
 ## O que a instalação limpa traz (e o que não traz)
 
 - **Traz:** taxonomia de categorias (Games, Celulares, PC Gamer, Áudio),
@@ -104,17 +122,20 @@ logs: `docker compose logs caddy`.
 ```bash
 cd /opt/oliveira-games
 docker compose ps                    # containers no ar?
-docker compose logs -f api           # logs da API (inclui a senha gerada na 1ª subida)
+docker compose logs -f api           # logs da API (a senha NUNCA aparece em log)
 docker compose logs -f caddy         # logs do HTTPS
 curl -s http://127.0.0.1/api/health  # a API responde?
 ```
 
-- **Senha do admin perdida:** a senha original está em
-  `/opt/oliveira-games/.admin-credentials` (chmod 600). Se também perdeu
-  esse arquivo, um admin logado redefine a senha de outro usuário na aba
-  Usuários; sem nenhum acesso, apague o banco (`data/oliveira.db`) e
-  suba de novo — a instalação recria o admin (e perde os dados; faça
-  backup antes).
+- **Senha do admin perdida / senha gerada não funciona no login:** a
+  senha está em `/opt/oliveira-games/.admin-credentials` (chmod 600) e
+  no `.env` (`ADMIN_PASSWORD`). Se nenhuma das duas funcionar, gere uma
+  senha nova **sem apagar dados**: `cd /opt/oliveira-games &&
+  sudo bash reset-admin.sh` (ver "Esqueci a senha do admin" acima). Um
+  admin logado também redefine a senha de outro usuário na aba Usuários.
+  A partir da v5.2 o instalador testa o login com a senha gerada antes
+  de declarar sucesso, e as senhas geradas não têm caracteres ambíguos
+  (sem 0, O, 1, l, I).
 - **Domínio errado:** edite `DOMAIN` e `SITE_URL` no `.env` e rode
   `docker compose up -d` (o Caddy reemite o certificado).
 - **Instalação sem Docker na máquina de desenvolvimento:** o

@@ -88,8 +88,8 @@ def ensure_admin(db: Session) -> AdminUser:
     - Usuários antigos (só e-mail, sem username) ganham o username do
       e-mail (ou `admin`) na migração — sem tocar na senha.
     - Se não existir ninguém: cria `admin` com a senha de ADMIN_PASSWORD,
-      ou, sem ela, uma senha aleatória forte impressa UMA vez no log
-      (o instalador install-vps.sh já gera e mostra essa senha).
+      ou, sem ela, uma senha aleatória forte. A senha NUNCA é impressa
+      em log (o instalador install-vps.sh já gera e mostra essa senha).
     """
     username = os.environ.get("ADMIN_USERNAME", "admin") or "admin"
     if db.query(AdminUser).count() > 0:
@@ -119,10 +119,37 @@ def ensure_admin(db: Session) -> AdminUser:
     db.commit()
     db.refresh(user)
     if generated:
-        print("=" * 70, flush=True)
-        print("OLIVEIRA GAMES — PRIMEIRO ADMIN CRIADO (senha gerada automaticamente)", flush=True)
-        print(f"Usuário: {username}", flush=True)
-        print(f"Senha:   {password}", flush=True)
-        print("Anote agora e troque a senha no primeiro acesso (Área da loja > Conta).", flush=True)
-        print("=" * 70, flush=True)
+        # NUNCA imprimir a senha em log: ela já foi entregue pelo instalador
+        # (install-vps.sh) e salva em .admin-credentials (chmod 600).
+        print("Admin criado (primeiro acesso). Senha em .admin-credentials.", flush=True)
+    return user
+
+
+def reset_admin_password(db: Session, username: str, new_password: str) -> AdminUser:
+    """Redefine a senha de um admin sem apagar nenhum dado (v5.2).
+
+    Usado pelo `reset-admin.sh` da VPS ("esqueci a senha do admin").
+    - Procura o usuário pelo username (ex.: `admin`).
+    - Se não achar, usa o primeiro admin ativo (migração de instalações
+      antigas, sem username) e dá a ele o username pedido.
+    - Se não existir nenhum usuário, cria o admin do zero.
+    - Sempre reativa o usuário (active=True) e commita.
+    Nunca imprime a senha.
+    """
+    user = db.query(AdminUser).filter(AdminUser.username == username).first()
+    if not user:
+        user = (db.query(AdminUser).filter(AdminUser.is_admin.is_(True))
+                .order_by(AdminUser.id).first())
+    if not user:
+        user = AdminUser(username=username, email=None,
+                         password_hash=hash_password(new_password),
+                         name="Admin Oliveira Games", is_admin=True, active=True)
+        db.add(user)
+    else:
+        user.password_hash = hash_password(new_password)
+        user.active = True
+        if not user.username:
+            user.username = username
+    db.commit()
+    db.refresh(user)
     return user

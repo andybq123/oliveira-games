@@ -438,7 +438,7 @@ export default function Admin() {
     return (
       <section className="container">
         <h1>Área da loja</h1>
-        <p style={{ color: 'var(--muted)' }}>Acesso restrito à equipe da Oliveira Games. No primeiro acesso, use o usuário <b>admin</b> e a senha gerada na instalação (mostrada uma vez ao final do install-vps.sh). Depois troque a senha em Conta.</p>
+        <p style={{ color: 'var(--muted)' }}>Acesso restrito à equipe da Oliveira Games.</p>
         <form onSubmit={login}>
           <label>Usuário</label><input value={username} onChange={e => setUsername(e.target.value)} autoComplete="username" placeholder="admin" />
           <label>Senha</label><input value={password} onChange={e => setPassword(e.target.value)} type="password" autoComplete="current-password" />

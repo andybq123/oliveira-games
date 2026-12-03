@@ -12,8 +12,10 @@
 #   3. Cria o .env com o domínio informado, JWT_SECRET e AGENT_API_KEY
 #      aleatórios e o primeiro admin (usuário `admin` + senha aleatória forte).
 #      Rodar de novo NÃO apaga as credenciais nem o banco de dados.
-#   4. Sobe os containers (api + web + caddy) e aguarda a API responder.
-#   5. Imprime a URL, o usuário admin e a senha gerada (UMA vez).
+#   4. Sobe os containers (api + web + caddy), aguarda a API responder e
+#      TESTA o login do admin com a senha do .env — se o login falhar,
+#      a instalação aborta em vez de dizer que deu certo (v5.2).
+#   5. Imprime a URL, o usuário admin e a senha gerada (UMA vez, lida do .env).
 #
 # Pré-requisitos: VPS Ubuntu 22.04/24.04 (ou Debian 11/12), DNS do domínio
 # apontando para o IP da VPS e portas 80/443 abertas. O Caddy obtém o
@@ -192,8 +194,14 @@ mkdir -p data uploads
 # --- 4. .env (cria uma vez; reinstalar NÃO apaga as credenciais) ---
 random_hex() { openssl rand -hex "${1:-32}"; }
 random_password() {
-  # 16 caracteres alfanuméricos (sem / + = para não quebrar o .env)
-  openssl rand -base64 18 | tr -d '/+=' | head -c 16
+  # 16 caracteres alfanuméricos SEM caracteres ambíguos (sem 0, O, 1, l, I),
+  # para não haver confusão na hora de digitar a senha gerada.
+  local pw="" chunk=""
+  while [ "${#pw}" -lt 16 ]; do
+    chunk="$(openssl rand -base64 32 | tr -d '/+=0O1lI\n')"
+    pw="$pw$chunk"
+  done
+  printf '%s' "${pw:0:16}"
 }
 if [ ! -f .env ]; then
   echo "== Criando .env (credenciais geradas automaticamente)..."
@@ -268,20 +276,55 @@ else
   echo "== API respondendo."
 fi
 
-# --- 7. resumo (a senha só aparece se foi gerada nesta instalação) ---
+# --- 6b. testar o login de verdade com as credenciais geradas ---
+# A senha é lida do .env (fonte única da verdade) — o que é testado aqui
+# é exatamente o que foi salvo no banco na criação do admin.
+echo "== Testando o login do admin com a senha gerada..."
+LOGIN_USER="$(grep '^ADMIN_USERNAME=' .env | cut -d= -f2- | tr -d '\r' || true)"
+LOGIN_USER="${LOGIN_USER:-admin}"
+LOGIN_PASS="$(grep '^ADMIN_PASSWORD=' .env | cut -d= -f2- | tr -d '\r' || true)"
+login_ok=0
+if [ -n "$LOGIN_PASS" ]; then
+  # --resolve faz o domínio apontar para a própria VPS (funciona mesmo
+  # antes do DNS propagar); o Caddy só responde pelo domínio, não por IP.
+  if curl -fsS -o /dev/null --resolve "$DOMAIN:443:127.0.0.1" \
+      -X POST "https://$DOMAIN/api/admin/login" \
+      -H 'Content-Type: application/json' \
+      -d "{\"username\":\"$LOGIN_USER\",\"password\":\"$LOGIN_PASS\"}" 2>/dev/null; then
+    login_ok=1
+  elif curl -fsSL -o /dev/null -H "Host: $DOMAIN" \
+      -X POST "http://127.0.0.1/api/admin/login" \
+      -H 'Content-Type: application/json' \
+      -d "{\"username\":\"$LOGIN_USER\",\"password\":\"$LOGIN_PASS\"}" 2>/dev/null; then
+    login_ok=1
+  fi
+fi
+if [ "$login_ok" -ne 1 ]; then
+  echo "ERRO: o site subiu, mas o LOGIN do admin FALHOU com a senha do .env." >&2
+  echo "Não considere a instalação concluída. Gere uma senha nova com:" >&2
+  echo "  cd $INSTALL_DIR && sudo bash reset-admin.sh" >&2
+  exit 1
+fi
+echo "== Login do admin testado com sucesso (usuário $LOGIN_USER)."
+
+# --- 7. resumo (a senha é lida do .env — fonte única da verdade) ---
 echo ""
 echo "=============================================================="
 echo "  Oliveira Games instalado"
 echo "  Site:  https://$DOMAIN"
 echo "  API:   https://$DOMAIN/api/health"
 echo "  Admin: https://$DOMAIN/admin"
-if [ -f .admin-credentials ] && grep -q "^Senha: " .admin-credentials; then
+PRINT_USER="$(grep '^ADMIN_USERNAME=' .env | cut -d= -f2- | tr -d '\r' || true)"
+PRINT_USER="${PRINT_USER:-admin}"
+PRINT_PASS="$(grep '^ADMIN_PASSWORD=' .env | cut -d= -f2- | tr -d '\r' || true)"
+if [ -n "$PRINT_PASS" ]; then
   echo ""
   echo "  Primeiro acesso (guarde e troque a senha depois):"
-  sed -n 's/^Usuário: /  Usuário: /p; s/^Senha: /  Senha:   /p' .admin-credentials
+  echo "  Usuário: $PRINT_USER"
+  echo "  Senha:   $PRINT_PASS"
   echo "  (Também salvo em $INSTALL_DIR/.admin-credentials, chmod 600.)"
 else
-  echo "  Usuário admin: o mesmo da instalação anterior (a senha não mudou)."
+  echo "  Usuário admin: $PRINT_USER (a senha não mudou)."
 fi
 echo ""
 echo "  Próximos passos:"

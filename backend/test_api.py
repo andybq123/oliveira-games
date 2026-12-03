@@ -821,3 +821,49 @@ def test_ensure_admin_never_overwrites_password():
         db.close()
     assert client.post("/api/admin/login", json={
         "username": "admin", "password": "senha-teste-123"}).status_code == 200
+
+
+def test_reset_admin_password_changes_login():
+    # v5.2: a lógica usada pelo reset-admin.sh — troca o hash, sem apagar dados.
+    from app.auth import reset_admin_password
+    from app.database import SessionLocal
+    # a senha do ADMIN_PASSWORD funciona antes do reset
+    assert client.post("/api/admin/login", json={
+        "username": "admin", "password": "senha-teste-123"}).status_code == 200
+    db = SessionLocal()
+    try:
+        reset_admin_password(db, "admin", "nova-senha-456")
+    finally:
+        db.close()
+    # a senha antiga deixa de funcionar e a nova passa a funcionar
+    assert client.post("/api/admin/login", json={
+        "username": "admin", "password": "senha-teste-123"}).status_code == 401
+    assert client.post("/api/admin/login", json={
+        "username": "admin", "password": "nova-senha-456"}).status_code == 200
+
+
+def test_reset_admin_password_creates_admin_when_missing():
+    # v5.2: sem nenhum usuário no banco, o reset cria o admin do zero.
+    from app.auth import reset_admin_password
+    from app.database import SessionLocal
+    from app.models import AdminUser
+    db = SessionLocal()
+    try:
+        db.query(AdminUser).delete()
+        db.commit()
+        assert client.post("/api/admin/login", json={
+            "username": "admin", "password": "senha-teste-123"}).status_code == 401
+        reset_admin_password(db, "admin", "senha-criada-789")
+    finally:
+        db.close()
+    assert client.post("/api/admin/login", json={
+        "username": "admin", "password": "senha-criada-789"}).status_code == 200
+
+
+def test_public_endpoints_never_expose_installer_commands():
+    # v5.2: produção — nenhum endpoint público expõe comandos de instalação/VPS.
+    r = client.get("/api/store-settings")
+    assert r.status_code == 200
+    body = r.text.lower()
+    assert "install-vps" not in body and "reset-admin" not in body
+    assert "curl -fssl" not in body and "docker compose" not in body
