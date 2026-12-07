@@ -4,6 +4,7 @@ import Home from './pages/Home'
 import ProductPage from './pages/ProductPage'
 import Assistencia from './pages/Assistencia'
 import Acompanhar from './pages/Acompanhar'
+import Orcamento from './pages/Orcamento'
 import Admin from './pages/Admin'
 import { LOGO_URL, LOGO_URL_REMOTE, STORE, applyTheme, initialTheme, useStoreSettings, waLinkFor, type Theme } from './api'
 
@@ -64,6 +65,7 @@ export default function App() {
         <Route path="/produto/:slug" element={<ProductPage />} />
         <Route path="/assistencia" element={<Assistencia />} />
         <Route path="/acompanhar" element={<Acompanhar />} />
+        <Route path="/orcamento/:token" element={<Orcamento />} />
         <Route path="/admin" element={<Admin />} />
       </Routes>
       <footer>

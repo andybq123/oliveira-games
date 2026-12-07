@@ -127,6 +127,7 @@ class ServiceOrder(Base):
     paid = Column(Boolean, default=False)  # cliente pagou?
     payment_method = Column(String(40), default="")  # dinheiro | pix | cartao_debito | cartao_credito
     photos = Column(JSON, default=list)  # list of /uploads/os/{protocol}/file.jpg
+    approval_token = Column(String(64), default="", index=True)  # v6: link público do orçamento
     created_by = Column(String(30), default="loja")  # loja | agente_muse | site
     notes = Column(Text, default="")  # internal comments (never shown publicly)
     created_at = Column(DateTime, default=now)

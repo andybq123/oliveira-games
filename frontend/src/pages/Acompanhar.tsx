@@ -2,9 +2,9 @@ import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useStoreSettings } from '../api'
 
-const STEPS = ['recebido', 'em_analise', 'aguardando_peca', 'em_reparo', 'pronto', 'entregue']
+const STEPS = ['recebido', 'em_analise', 'aguardando_aprovacao', 'aprovado', 'aguardando_peca', 'em_reparo', 'pronto', 'entregue']
 const LABELS: Record<string, string> = {
-  recebido: 'Recebido', em_analise: 'Em análise', aguardando_peca: 'Aguardando peça',
+  recebido: 'Recebido', em_analise: 'Em análise', aguardando_aprovacao: 'Aguardando sua aprovação', aprovado: 'Orçamento aprovado', aguardando_peca: 'Aguardando peça',
   em_reparo: 'Em reparo', pronto: 'Pronto para retirada', entregue: 'Entregue', cancelado: 'Cancelado',
 }
 
