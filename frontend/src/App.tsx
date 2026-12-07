@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Link, Route, Routes } from 'react-router-dom'
+import { useEffect, useState } from 'react'
+import { Link, NavLink, Route, Routes, useLocation } from 'react-router-dom'
 import Home from './pages/Home'
 import ProductPage from './pages/ProductPage'
 import Assistencia from './pages/Assistencia'
@@ -28,6 +28,9 @@ export function Logo({ className }: { className?: string }) {
 export default function App() {
   const store = useStoreSettings()
   const [theme, setTheme] = useState<Theme>(() => initialTheme())
+  const [menuOpen, setMenuOpen] = useState(false)
+  const location = useLocation()
+  useEffect(() => { setMenuOpen(false) }, [location.pathname])
   const toggleTheme = () => {
     const next: Theme = theme === 'dark' ? 'light' : 'dark'
     setTheme(next)
@@ -36,19 +39,24 @@ export default function App() {
   return (
     <>
       <header>
-        <nav className="nav">
+        <nav className="nav" aria-label="Menu principal">
           <Link to="/" className="logo" aria-label="Oliveira Games — início">
             <Logo />
           </Link>
-          <Link to="/">Loja</Link>
-          <Link to="/assistencia">Assistência</Link>
-          <Link to="/acompanhar" className="btn yellow os-nav-btn">🔎 Acompanhar minha OS</Link>
-          <Link to="/admin">Área da loja</Link>
+          <div className={`nav-links${menuOpen ? ' open' : ''}`}>
+            <NavLink to="/" end>Loja</NavLink>
+            <NavLink to="/assistencia">Assistência</NavLink>
+            <NavLink to="/acompanhar">Acompanhar OS</NavLink>
+            <NavLink to="/admin">Área da loja</NavLink>
+          </div>
           <span className="spacer" />
-          <button className="theme-toggle" onClick={toggleTheme} aria-label="Alternar tema claro e escuro">
-            {theme === 'dark' ? '☀️ Claro' : '🌙 Escuro'}
-          </button>
-          <a className="btn" href={waLinkFor(store.whatsapp_number, 'Olá! Vim pelo site da Oliveira Games.')} target="_blank" rel="noreferrer">WhatsApp {store.whatsapp_display}</a>
+          <div className="nav-actions">
+            <button className="theme-toggle" onClick={toggleTheme} aria-label="Alternar tema claro e escuro">
+              {theme === 'dark' ? '☀️' : '🌙'}
+            </button>
+            <a className="btn sm wa-btn" href={waLinkFor(store.whatsapp_number, 'Olá! Vim pelo site da Oliveira Games.')} target="_blank" rel="noreferrer">WhatsApp</a>
+            <button className="menu-toggle" onClick={() => setMenuOpen(o => !o)} aria-expanded={menuOpen} aria-label="Abrir menu">☰</button>
+          </div>
         </nav>
       </header>
       <Routes>
