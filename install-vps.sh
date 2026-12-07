@@ -203,6 +203,12 @@ random_password() {
   done
   printf '%s' "${pw:0:16}"
 }
+# v5.5: .env antigos podem ter valores quebrados ("<redacted>") — conserta sem apagar nada
+if [ -f .env ] && grep -q '<redacted>' .env; then
+  echo "== Consertando valores inválidos no .env..."
+  sed -i -e 's|^DATABASE_URL=<redacted>.*|DATABASE_URL=sqlite:///./data/oliveira.db|' \
+         -e 's|^\([A-Z_]*\)=<redacted>.*|\1=|' .env
+fi
 if [ ! -f .env ]; then
   echo "== Criando .env (credenciais geradas automaticamente)..."
   ADMIN_PASSWORD="$(random_password)"
@@ -211,7 +217,7 @@ if [ ! -f .env ]; then
 # NUNCA commite este arquivo. Guarde a senha do admin com cuidado.
 DOMAIN=$DOMAIN
 SITE_URL=https://$DOMAIN
-DATABASE_URL=<redacted>
+DATABASE_URL=sqlite:///./data/oliveira.db
 ADMIN_USERNAME=admin
 ADMIN_PASSWORD=$ADMIN_PASSWORD
 JWT_SECRET=$(random_hex 32)
@@ -220,10 +226,10 @@ SEED_DEMO=false
 MP_ACCESS_TOKEN=
 MP_WEBHOOK_SECRET=
 EVOLUTION_API_URL=
-EVOLUTION_API_KEY=<redacted>
+EVOLUTION_API_KEY=
 EVOLUTION_INSTANCE=oliveira-games
 WHATSAPP_NUMBER=5547991794545
-FOURZEROTWO_API_KEY=<redacted>
+FOURZEROTWO_API_KEY=
 EOF
   chmod 600 .env
   # Credenciais do primeiro acesso (também impressas no final).

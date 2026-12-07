@@ -47,6 +47,15 @@ if [ ! -f "$INSTALL_DIR/docker-compose.yml" ]; then
 fi
 cd "$INSTALL_DIR"
 
+# --- 0. conserta valores quebrados no .env ("<redacted>") e reinicia a api ---
+if [ -f .env ] && grep -q '<redacted>' .env; then
+  echo "== Consertando valores inválidos no .env..."
+  sed -i -e 's|^DATABASE_URL=<redacted>.*|DATABASE_URL=sqlite:///./data/oliveira.db|' \
+         -e 's|^\([A-Z_]*\)=<redacted>.*|\1=|' .env
+  docker compose up -d --force-recreate api
+  sleep 5
+fi
+
 # --- 1. a api precisa estar rodando (é nela que o hash é atualizado) ---
 if ! docker compose ps --services --status running 2>/dev/null | grep -qx 'api'; then
   if ! docker compose exec -T api true 2>/dev/null; then
