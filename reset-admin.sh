@@ -6,8 +6,12 @@
 #
 # O que ele faz:
 #   1. Gera uma senha nova, sem caracteres ambíguos (sem 0, O, 1, l, I).
-#   2. Atualiza o hash do usuário `admin` DIRETAMENTE no banco, usando o
-#      hash_password do próprio app (via `docker compose exec api`) —
+#   2. Atualiza o hash do usuário `admin` DIRETAMENTE no banco, usando
+#      SÓ imports que existem desde a v1 (hash_password, SessionLocal,
+#      AdminUser) — NÃO depende do helper reset_admin_password (v5.2),
+#      porque o container da api pode estar com o código desatualizado
+#      (foi o que matou o reset em silêncio na v5.2). Nenhum erro aqui
+#      pode abortar o script sem mensagem: o exec é guardado por `if !`.
 #      NÃO recria o banco nem apaga nenhum dado (produtos, clientes, OS,
 #      vendas e caixa ficam intactos).
 #   3. Atualiza ADMIN_PASSWORD no .env e em .admin-credentials (chmod 600).
@@ -61,26 +65,56 @@ DOMAIN="${DOMAIN:-oliveiragames.com.br}"
 random_password() {
   local pw="" chunk=""
   while [ "${#pw}" -lt 16 ]; do
-    chunk="$(openssl rand -base64 32 | tr -d '/+=0O1lI\n')"
+    chunk="$(openssl rand -base64 32 2>/dev/null | tr -d '/+=0O1lI\n')" \
+      || { echo "ERRO: não consegui gerar a senha (openssl falhou)." >&2; exit 1; }
     pw="$pw$chunk"
   done
   printf '%s' "${pw:0:16}"
 }
 NEW_PASSWORD="$(random_password)"
 
-# --- 3. atualizar o hash no banco (hash do próprio app, sem apagar dados) ---
+# --- 3. atualizar o hash no banco (só imports da v1 — nunca o helper v5.2) ---
+# O container da api pode rodar QUALQUER versão instalada (ex.: v5.1, sem
+# reset_admin_password). Por isso o python embutido usa só hash_password,
+# SessionLocal e AdminUser, que existem desde a v1, e replica a lógica do
+# helper: busca por username, cai para o primeiro admin, cria se não houver.
+# O exec é guardado por `if !` — se falhar, imprime ERRO + logs e sai 1;
+# nada aqui pode morrer em silêncio por causa do `set -e`.
 echo "== Redefinindo a senha do usuário '$ADMIN_USERNAME' no banco..."
-docker compose exec -T -e RESET_USER="$ADMIN_USERNAME" -e RESET_PASS="$NEW_PASSWORD" api python -c '
-import os, sys
-from app.auth import reset_admin_password
+if ! docker compose exec -T -e RESET_USER="$ADMIN_USERNAME" -e RESET_PASS="$NEW_PASSWORD" api python -c '
+import os
+from app.auth import hash_password
 from app.database import SessionLocal
+from app.models import AdminUser
 db = SessionLocal()
 try:
-    user = reset_admin_password(db, os.environ["RESET_USER"], os.environ["RESET_PASS"])
+    user = db.query(AdminUser).filter(AdminUser.username == os.environ["RESET_USER"]).first()
+    if not user:
+        user = db.query(AdminUser).filter(AdminUser.is_admin.is_(True)).order_by(AdminUser.id).first()
+    if not user:
+        user = AdminUser(username=os.environ["RESET_USER"], email=None,
+                         password_hash=hash_password(os.environ["RESET_PASS"]),
+                         name="Admin Oliveira Games", is_admin=True, active=True)
+        db.add(user)
+    else:
+        user.password_hash = hash_password(os.environ["RESET_PASS"])
+        user.active = True
+        if not user.username:
+            user.username = os.environ["RESET_USER"]
+    db.commit()
+    db.refresh(user)
     print("OK " + (user.username or "?"))
 finally:
     db.close()
-'
+'; then
+  echo "ERRO: não consegui atualizar a senha no banco." >&2
+  echo "O container da api pode estar com o código desatualizado." >&2
+  echo "Atualize o código e rode o reset de novo:" >&2
+  echo "  cd $INSTALL_DIR && git pull && docker compose up -d --build" >&2
+  echo "Últimas linhas do log da api:" >&2
+  docker compose logs --tail=50 api >&2 || true
+  exit 1
+fi
 
 # --- 4. atualizar .env e .admin-credentials (chmod 600) ---
 if grep -q '^ADMIN_PASSWORD=' .env; then

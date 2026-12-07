@@ -114,6 +114,9 @@ sudo bash reset-admin.sh
 A senha nova é impressa uma vez no final (e salva em `.admin-credentials`,
 chmod 600). Depois troque em `/admin` → aba **Conta** → “Alterar senha”.
 
+> Se o reset falhar, atualize o código e rode de novo:
+> `cd /opt/oliveira-games && git pull && docker compose up -d --build && sudo bash reset-admin.sh`
+
 ## Deploy na VPS (Ubuntu) — instalação automática
 
 ```bash

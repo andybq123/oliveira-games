@@ -72,6 +72,16 @@ A senha nova é impressa uma vez no final. Depois troque em
 se o container da api não estiver rodando — suba o site primeiro
 (`docker compose up -d`).
 
+> **Se o reset falhar em silêncio ou der erro ao atualizar o banco:**
+> o script usa só código que existe desde a v1, então ele funciona mesmo
+> com o container desatualizado. Se ainda assim falhar, atualize o código
+> e rode o reset de novo:
+>
+> ```bash
+> cd /opt/oliveira-games && git pull && docker compose up -d --build
+> sudo bash reset-admin.sh
+> ```
+
 ## O que a instalação limpa traz (e o que não traz)
 
 - **Traz:** taxonomia de categorias (Games, Celulares, PC Gamer, Áudio),
