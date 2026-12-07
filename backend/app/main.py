@@ -778,10 +778,17 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
     subject = (body.username or "").strip() or (body.email or "").strip()
     if not subject:
         raise HTTPException(401, "Informe o usuário e a senha")
-    user = db.query(AdminUser).filter(AdminUser.username == subject).first()
+    # v5.4: usuário sem diferenciar maiúsculas (celular costuma digitar "Admin")
+    # e senha tolerante a espaço colado no começo/fim ao copiar do terminal.
+    key = subject.lower()
+    user = db.query(AdminUser).filter(func.lower(AdminUser.username) == key).first()
     if not user and "@" in subject:
-        user = db.query(AdminUser).filter(AdminUser.email == subject).first()
-    if not user or not verify_password(body.password, user.password_hash):
+        user = db.query(AdminUser).filter(func.lower(AdminUser.email) == key).first()
+    password = body.password or ""
+    if not user or not (verify_password(password, user.password_hash)
+                        or (password.strip() != password
+                            and verify_password(password.strip(), user.password_hash))):
+        log.info("login recusado para o usuário %r", subject)
         raise HTTPException(401, "Usuário ou senha inválidos")
     if not user.active:
         raise HTTPException(403, "Usuário desativado. Fale com o administrador.")

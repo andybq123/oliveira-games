@@ -145,8 +145,21 @@ export default function Admin() {
 
   const login = async (e: React.FormEvent) => {
     e.preventDefault(); setError('')
-    const r = await fetch('/api/admin/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) })
-    if (!r.ok) { setError('Usuário ou senha inválidos.'); return }
+    let r: Response
+    try {
+      r = await fetch('/api/admin/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: username.trim(), password }) })
+    } catch {
+      setError('Sem conexão com o servidor. Verifique a internet ou se o sistema está no ar.'); return
+    }
+    if (!r.ok) {
+      // v5.4: só 401 é senha errada; o resto (servidor fora, usuário desativado) mostra o motivo real
+      const d = await r.json().catch(() => null) as { detail?: unknown } | null
+      const detail = d && typeof d.detail === 'string' ? d.detail : ''
+      if (r.status === 401) setError(detail || 'Usuário ou senha inválidos.')
+      else if (r.status === 403) setError(detail || 'Usuário desativado. Fale com o administrador.')
+      else setError(`O servidor não respondeu direito (erro ${r.status}). Tente de novo em instantes.`)
+      return
+    }
     const d = await r.json()
     localStorage.setItem('og_token', d.token)
     setToken(d.token)
@@ -440,8 +453,8 @@ export default function Admin() {
         <h1>Área da loja</h1>
         <p style={{ color: 'var(--muted)' }}>Acesso restrito à equipe da Oliveira Games.</p>
         <form onSubmit={login}>
-          <label>Usuário</label><input value={username} onChange={e => setUsername(e.target.value)} autoComplete="username" placeholder="admin" />
-          <label>Senha</label><input value={password} onChange={e => setPassword(e.target.value)} type="password" autoComplete="current-password" />
+          <label>Usuário</label><input value={username} onChange={e => setUsername(e.target.value)} autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="admin" />
+          <label>Senha</label><input value={password} onChange={e => setPassword(e.target.value)} type="password" autoComplete="current-password" autoCapitalize="none" autoCorrect="off" spellCheck={false} />
           <button className="btn" style={{ marginTop: 16 }}>Entrar</button>
         </form>
         {error && <p className="error">{error}</p>}

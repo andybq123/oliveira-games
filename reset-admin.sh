@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Oliveira Games — redefinir a senha do admin (v5.2).
+# Oliveira Games — redefinir a senha do admin (v5.4).
 #
 # Uso (na VPS, dentro da pasta do projeto):
 #   cd /opt/oliveira-games && sudo bash reset-admin.sh [--dir /opt/oliveira-games]
@@ -89,8 +89,10 @@ from app.models import AdminUser
 db = SessionLocal()
 try:
     user = db.query(AdminUser).filter(AdminUser.username == os.environ["RESET_USER"]).first()
+    fallback = False
     if not user:
         user = db.query(AdminUser).filter(AdminUser.is_admin.is_(True)).order_by(AdminUser.id).first()
+        fallback = user is not None
     if not user:
         user = AdminUser(username=os.environ["RESET_USER"], email=None,
                          password_hash=hash_password(os.environ["RESET_PASS"]),
@@ -99,7 +101,9 @@ try:
     else:
         user.password_hash = hash_password(os.environ["RESET_PASS"])
         user.active = True
-        if not user.username:
+        # v5.4: renomeia o admin antigo para o usuario mostrado no final,
+        # senao a senha nova so funcionaria com o username antigo.
+        if fallback or not user.username:
             user.username = os.environ["RESET_USER"]
     db.commit()
     db.refresh(user)
