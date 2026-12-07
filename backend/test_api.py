@@ -867,3 +867,32 @@ def test_public_endpoints_never_expose_installer_commands():
     body = r.text.lower()
     assert "install-vps" not in body and "reset-admin" not in body
     assert "curl -fssl" not in body and "docker compose" not in body
+
+
+def test_login_usuario_sem_diferenciar_maiusculas():
+    r = client.post("/api/admin/login", json={"username": "Admin", "password": "senha-teste-123"})
+    assert r.status_code == 200, r.text
+
+
+def test_login_senha_com_espaco_colado():
+    r = client.post("/api/admin/login", json={"username": "admin", "password": " senha-teste-123 "})
+    assert r.status_code == 200, r.text
+
+
+def test_login_senha_errada_continua_recusada():
+    r = client.post("/api/admin/login", json={"username": "admin", "password": "senha-errada"})
+    assert r.status_code == 401
+
+
+def test_reset_renomeia_admin_antigo():
+    from app.auth import reset_admin_password
+    from app.database import SessionLocal
+    from app.models import AdminUser
+    db = SessionLocal()
+    user = db.query(AdminUser).filter(AdminUser.username == "admin").first()
+    user.username = "oliveirabqx1717"  # como a migração v4 -> v5 nomeava
+    db.commit()
+    reset_admin_password(db, "admin", "nova-senha-456")
+    db.close()
+    r = client.post("/api/admin/login", json={"username": "admin", "password": "nova-senha-456"})
+    assert r.status_code == 200, r.text

@@ -137,9 +137,11 @@ def reset_admin_password(db: Session, username: str, new_password: str) -> Admin
     Nunca imprime a senha.
     """
     user = db.query(AdminUser).filter(AdminUser.username == username).first()
+    fallback = False
     if not user:
         user = (db.query(AdminUser).filter(AdminUser.is_admin.is_(True))
                 .order_by(AdminUser.id).first())
+        fallback = user is not None
     if not user:
         user = AdminUser(username=username, email=None,
                          password_hash=hash_password(new_password),
@@ -148,7 +150,10 @@ def reset_admin_password(db: Session, username: str, new_password: str) -> Admin
     else:
         user.password_hash = hash_password(new_password)
         user.active = True
-        if not user.username:
+        # v5.4: o admin antigo pode ter ganho outro username na migração
+        # (ex.: parte do e-mail). Ele passa a se chamar `username`, senão a
+        # senha nova não funciona com o usuário que o script mostra.
+        if fallback or not user.username:
             user.username = username
     db.commit()
     db.refresh(user)
