@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useStoreSettings } from '../api'
 
@@ -24,6 +24,9 @@ export default function Acompanhar() {
     if (!r.ok) { setError('Protocolo não encontrado. Confira o número (ex.: OG-2026-0001).'); return }
     setOs(await r.json())
   }
+
+  // v6: vindo da página inicial com ?protocolo=, já consulta sozinho
+  useEffect(() => { if (params.get('protocolo')) lookup() }, []) // eslint-disable-line
 
   const idx = os ? STEPS.indexOf(os.status) : -1
   return (

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { authHeaders, brl, fetchCategories, lookupImei, type CashEntry, type Category, type Customer, type PrinterSettings, type Product, type ServiceItem, type StoreSettings } from '../api'
+import { Logo } from '../App'
 import PrintSheet, { type PrintOSData } from './PrintOS'
 
 const STATUSES = ['recebido', 'em_analise', 'aguardando_aprovacao', 'aprovado', 'aguardando_peca', 'em_reparo', 'pronto', 'entregue', 'cancelado']
@@ -449,32 +450,69 @@ export default function Admin() {
 
   if (!token) {
     return (
-      <section className="container">
-        <h1>Área da loja</h1>
-        <p style={{ color: 'var(--muted)' }}>Acesso restrito à equipe da Oliveira Games.</p>
-        <form onSubmit={login}>
-          <label>Usuário</label><input value={username} onChange={e => setUsername(e.target.value)} autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="admin" />
-          <label>Senha</label><input value={password} onChange={e => setPassword(e.target.value)} type="password" autoComplete="current-password" autoCapitalize="none" autoCorrect="off" spellCheck={false} />
-          <button className="btn" style={{ marginTop: 16 }}>Entrar</button>
-        </form>
-        {error && <p className="error">{error}</p>}
-      </section>
+      <div className="login-wrap">
+        <div className="login-card">
+          <Logo />
+          <h1>Área da loja</h1>
+          <p className="muted" style={{ margin: 0 }}>Acesso restrito à equipe da Oliveira Games.</p>
+          <form onSubmit={login}>
+            <label htmlFor="login-user">Usuário</label><input id="login-user" value={username} onChange={e => setUsername(e.target.value)} autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="admin" />
+            <label htmlFor="login-pass">Senha</label><input id="login-pass" value={password} onChange={e => setPassword(e.target.value)} type="password" autoComplete="current-password" autoCapitalize="none" autoCorrect="off" spellCheck={false} />
+            <button className="btn">Entrar</button>
+          </form>
+          {error && <p className="error">{error}</p>}
+        </div>
+      </div>
     )
   }
 
+  const NAV: { group: string; items: { id: Tab; label: string; icon: string; count?: number }[] }[] = [
+    { group: 'Operação', items: [
+      { id: 'resumo', label: 'Resumo', icon: '📊' },
+      { id: 'os', label: 'Assistência', icon: '🛠️', ...(stats ? { count: stats.os_abertas } : {}) },
+      { id: 'clientes', label: 'Clientes', icon: '👥' },
+      { id: 'vendas', label: 'Vendas', icon: '🧾' },
+      { id: 'caixa', label: 'Caixa', icon: '💰' },
+    ] },
+    { group: 'Catálogo', items: [
+      { id: 'servicos', label: 'Serviços', icon: '🔧' },
+      { id: 'produtos', label: 'Produtos', icon: '📦' },
+      { id: 'categorias', label: 'Categorias', icon: '🗂️' },
+    ] },
+    { group: 'Configurações', items: [
+      { id: 'loja', label: 'Loja e impressora', icon: '🏪' },
+      { id: 'usuarios', label: 'Usuários', icon: '🔐' },
+      { id: 'conta', label: 'Minha conta', icon: '👤' },
+    ] },
+  ]
+  const current = NAV.flatMap(g => g.items).find(i => i.id === tab)
+  const logout = () => { localStorage.removeItem('og_token'); setToken('') }
+
   return (
-    <section className="container">
-      <h1>Área da loja</h1>
+    <div className="admin-shell">
+      <aside className="admin-side">
+        <div className="who"><b>Oliveira Games</b><small>Painel da loja</small></div>
+        <nav aria-label="Painel">
+          {NAV.map(g => (
+            <div className="side-group" key={g.group}>
+              <span>{g.group}</span>
+              {g.items.map(i => (
+                <button key={i.id} className={`side-link${tab === i.id ? ' active' : ''}`} onClick={() => { setTab(i.id); setOk(''); setError('') }}>
+                  <span aria-hidden>{i.icon}</span>{i.label}{i.count ? <span className="count">{i.count}</span> : null}
+                </button>
+              ))}
+            </div>
+          ))}
+          <div className="side-group">
+            <span>Sessão</span>
+            <button className="side-link" onClick={logout}><span aria-hidden>🚪</span>Sair</button>
+          </div>
+        </nav>
+      </aside>
+      <section className="admin-main">
+      <div className="admin-title"><h1>{current?.label || 'Painel'}</h1></div>
       {ok && <p className="ok-msg">{ok}</p>}
       {error && <p className="error">{error}</p>}
-      <div className="filters">
-        {(['resumo', 'vendas', 'os', 'servicos', 'clientes', 'caixa', 'produtos', 'categorias', 'usuarios', 'loja', 'conta'] as Tab[]).map(t => (
-          <button key={t} className={tab === t ? 'active' : ''} onClick={() => { setTab(t); setOk(''); setError('') }}>
-            {{ resumo: 'Resumo', vendas: 'Vendas', os: 'Assistência', servicos: 'Serviços', clientes: 'Clientes', caixa: 'Caixa', produtos: 'Produtos', categorias: 'Categorias', usuarios: 'Usuários', loja: 'Loja', conta: 'Conta' }[t]}
-          </button>
-        ))}
-        <button onClick={() => { localStorage.removeItem('og_token'); setToken('') }}>Sair</button>
-      </div>
       {printData && <PrintSheet data={printData} onClose={() => setPrintData(null)} />}
 
       {tab === 'resumo' && stats && (
@@ -527,7 +565,7 @@ export default function Admin() {
             <button className="btn">Registrar venda</button>
           </form>
           <h2 style={{ marginTop: 24 }}>Vendas — balcão e online</h2>
-          <table>
+          <div className="table-wrap"><table>
             <thead><tr><th>Data</th><th>Canal</th><th>Itens</th><th>Total</th><th>Pagamento</th><th>Status</th></tr></thead>
             <tbody>
               {sales.map(s => (
@@ -545,7 +583,7 @@ export default function Admin() {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
           {sales.length === 0 && <p>Nenhuma venda registrada ainda.</p>}
         </>
       )}
@@ -659,12 +697,12 @@ export default function Admin() {
               {STATUSES.map(s => <option key={s} value={s}>{STATUS_LABELS[s]}</option>)}
             </select>
           </div>
-          <table>
+          <div className="table-wrap"><table>
             <thead><tr><th>Protocolo</th><th>Cliente</th><th>Aparelho</th><th>Problema</th><th>Status</th><th></th></tr></thead>
             <tbody>
               {filteredOs.map(o => (
                 <tr key={o.id}>
-                  <td>{o.protocol}</td>
+                  <td><b>{o.protocol}</b><br /><span className={`status-pill s-${o.status}`}>{STATUS_LABELS[o.status] || o.status}</span></td>
                   <td>{o.customer.name}<br /><small style={{ color: 'var(--muted)' }}>{o.customer.phone}</small></td>
                   <td>{o.brand} {o.model} ({o.device_type})</td>
                   <td>{o.problem}</td>
@@ -674,11 +712,11 @@ export default function Admin() {
                     </select>
                     {o.status === 'pronto' && <div><small>✅ cliente avisado no WhatsApp</small></div>}
                   </td>
-                  <td><button className="btn ghost" onClick={() => openOs(o.id)}>Detalhes</button></td>
+                  <td><button className="btn ghost sm" onClick={() => openOs(o.id)}>Detalhes</button></td>
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
           {filteredOs.length === 0 && <p>Nenhuma OS encontrada.</p>}
           {osDetail && (
             <div className="card" style={{ marginTop: 16 }}>
@@ -774,7 +812,7 @@ export default function Admin() {
           <h2 style={{ marginTop: 28 }}>Pedidos de orçamento do site</h2>
           <p style={{ color: 'var(--muted)' }}>Pedidos feitos pelo site público. Não são OS — quando o cliente trouxer o aparelho, abra a OS acima.</p>
           {budgets.length === 0 ? <p>Nenhum pedido de orçamento.</p> : (
-            <table>
+            <div className="table-wrap"><table>
               <thead><tr><th>Cliente</th><th>Aparelho</th><th>Problema</th><th>Status</th></tr></thead>
               <tbody>
                 {budgets.map(b => (
@@ -793,7 +831,7 @@ export default function Admin() {
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </table></div>
           )}
 
           <h2 style={{ marginTop: 28 }}>Base TAC (consulta de IMEI)</h2>
@@ -843,7 +881,7 @@ export default function Admin() {
           {DEVICE_TYPES.map(dt => (
             <div key={dt} style={{ marginTop: 20 }}>
               <h3>{DEVICE_LABELS[dt]}</h3>
-              <table>
+              <div className="table-wrap"><table>
                 <thead><tr><th>Serviço</th><th>Preço</th><th>Ativo</th><th></th></tr></thead>
                 <tbody>
                   {services.filter(s => s.device_type === dt).map(s => (
@@ -858,7 +896,7 @@ export default function Admin() {
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </table></div>
             </div>
           ))}
         </>
@@ -893,7 +931,7 @@ export default function Admin() {
               {cuf.id > 0 && <button type="button" className="btn ghost" onClick={() => setCuf({ id: 0, name: '', phone: '', email: '', cpf: '', address: '' })}>Cancelar edição</button>}
             </div>
           </form>
-          <table style={{ marginTop: 16 }}>
+          <div className="table-wrap"><table style={{ marginTop: 16 }}>
             <thead><tr><th>Nome</th><th>Telefone</th><th>CPF</th><th>E-mail</th><th></th></tr></thead>
             <tbody>
               {customers.map(c => (
@@ -906,7 +944,7 @@ export default function Admin() {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
           {customers.length === 0 && <p>Nenhum cliente cadastrado ainda.</p>}
         </>
       )}
@@ -969,7 +1007,7 @@ export default function Admin() {
             <button className="btn" style={{ marginTop: 12 }}>Lançar no caixa</button>
           </form>
           <h3 style={{ marginTop: 24 }}>Lançamentos</h3>
-          <table>
+          <div className="table-wrap"><table>
             <thead><tr><th>Data</th><th>Tipo</th><th>Origem</th><th>Descrição</th><th>Método</th><th>Valor</th></tr></thead>
             <tbody>
               {cash.map(e => (
@@ -983,7 +1021,7 @@ export default function Admin() {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
           {cash.length === 0 && <p>Nenhum lançamento no caixa ainda.</p>}
         </>
       )}
@@ -1043,7 +1081,7 @@ export default function Admin() {
               {pf.id > 0 && <button type="button" className="btn ghost" onClick={() => setPf({ id: 0, name: '', category: 'games', subcategory: 'consoles', price: '', stock: '1', status: 'in_stock', description: '', image_url: '', warranty_months: '' })}>Cancelar edição</button>}
             </div>
           </form>
-          <table style={{ marginTop: 16 }}>
+          <div className="table-wrap"><table style={{ marginTop: 16 }}>
             <thead><tr><th></th><th>Produto</th><th>Categoria</th><th>Preço</th><th>Estoque</th><th>Status</th><th></th></tr></thead>
             <tbody>
               {products.map(p => (
@@ -1066,7 +1104,7 @@ export default function Admin() {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
         </>
       )}
 
@@ -1125,7 +1163,7 @@ export default function Admin() {
             <button className="btn" style={{ marginTop: 16 }}>{uf.id > 0 ? 'Salvar alterações' : 'Criar usuário'}</button>
             {uf.id > 0 && <button type="button" className="btn ghost" style={{ marginLeft: 8 }} onClick={() => setUf({ id: 0, username: '', name: '', email: '', password: '', is_admin: false })}>Cancelar edição</button>}
           </form>
-          <table style={{ marginTop: 16 }}>
+          <div className="table-wrap"><table style={{ marginTop: 16 }}>
             <thead><tr><th>Usuário</th><th>Nome</th><th>E-mail</th><th>Admin</th><th>Status</th><th>Ações</th></tr></thead>
             <tbody>
               {users.map(u => (
@@ -1147,7 +1185,7 @@ export default function Admin() {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
         </>
       )}
 
@@ -1272,5 +1310,6 @@ export default function Admin() {
         </>
       )}
     </section>
+    </div>
   )
 }
