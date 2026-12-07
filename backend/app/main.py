@@ -9,6 +9,7 @@ Admin: JWT login + CRUD products/categories/customers/OS/sales + stats
 import logging
 import os
 import re
+import secrets
 import shutil
 import threading
 import urllib.parse
@@ -64,12 +65,23 @@ def startup():
     try:
         _migrate_v4(db)
         _migrate_v5(db)
+        _migrate_v6(db)
         ensure_admin(db)
         # Instalação limpa (v5): seed() só cria taxonomia, serviços fixos,
         # base TAC e dados da loja. Produtos só com SEED_DEMO=true.
         seed_products(db)
     finally:
         db.close()
+
+
+def _migrate_v6(db: Session):
+    """v6: link de aprovação de orçamento (service_orders.approval_token)."""
+    from sqlalchemy import text
+    cols = {row[1] for row in db.execute(text("PRAGMA table_info(service_orders)")).fetchall()}
+    if "approval_token" not in cols:
+        db.execute(text("ALTER TABLE service_orders ADD COLUMN approval_token VARCHAR(64) DEFAULT ''"))
+        log.info("migração v6: coluna service_orders.approval_token criada")
+    db.commit()
 
 
 def _migrate_v5(db: Session):
@@ -1313,7 +1325,8 @@ def os_admin_out(db: Session, o: ServiceOrder) -> dict:
               "paid": bool(o.paid), "payment_method": o.payment_method or "",
               "total": o.price_final if o.price_final is not None else compute_os_total(db, o),
               "services": os_service_items_out(db, o),
-              "parts": os_part_items_out(db, o)})
+              "parts": os_part_items_out(db, o),
+              "budget_url": budget_url(o) if o.approval_token else ""})
     return d
 
 
@@ -1586,6 +1599,159 @@ def admin_os_ready(oid: int, admin: AdminUser = Depends(get_current_admin),
                os_ready_message(os_.customer.name.split()[0], os_.protocol, os_.model or os_.device_type, SITE_URL))
     db.refresh(os_)
     return os_public(os_)
+
+
+# ---------- v6: fotos do aparelho (admin) ----------
+MAX_OS_PHOTOS = 12
+
+
+@app.post("/api/admin/os/{oid}/photos")
+async def admin_os_add_photos(oid: int, photos: list[UploadFile] = File(...),
+                              admin: AdminUser = Depends(get_current_admin),
+                              db: Session = Depends(get_db)):
+    os_ = db.query(ServiceOrder).filter(ServiceOrder.id == oid).first()
+    if not os_:
+        raise HTTPException(404, "OS não encontrada")
+    current = list(os_.photos or [])
+    if len(current) + len(photos) > MAX_OS_PHOTOS:
+        raise HTTPException(400, f"Máximo de {MAX_OS_PHOTOS} fotos por OS")
+    folder = UPLOADS_DIR / "os" / os_.protocol
+    folder.mkdir(parents=True, exist_ok=True)
+    for photo in photos:
+        ext = Path(photo.filename or "").suffix.lower() or ".jpg"
+        if ext not in PHOTO_EXTS:
+            raise HTTPException(400, "Use fotos JPG, PNG ou WEBP")
+        data = await photo.read()
+        if len(data) > MAX_PHOTO_BYTES:
+            raise HTTPException(400, "Cada foto pode ter no máximo 5 MB")
+        name = f"foto-{uuid.uuid4().hex[:8]}{ext}"
+        (folder / name).write_bytes(data)
+        current.append(f"/uploads/os/{os_.protocol}/{name}")
+    os_.photos = current
+    db.commit()
+    db.refresh(os_)
+    return os_admin_out(db, os_)
+
+
+@app.delete("/api/admin/os/{oid}/photos")
+def admin_os_remove_photo(oid: int, path: str, admin: AdminUser = Depends(get_current_admin),
+                          db: Session = Depends(get_db)):
+    os_ = db.query(ServiceOrder).filter(ServiceOrder.id == oid).first()
+    if not os_:
+        raise HTTPException(404, "OS não encontrada")
+    current = list(os_.photos or [])
+    if path not in current:
+        raise HTTPException(404, "Foto não encontrada nesta OS")
+    current.remove(path)
+    os_.photos = current
+    db.commit()
+    prefix = f"/uploads/os/{os_.protocol}/"
+    if path.startswith(prefix) and "/" not in path[len(prefix):]:
+        (UPLOADS_DIR / path[len("/uploads/"):]).unlink(missing_ok=True)
+    db.refresh(os_)
+    return os_admin_out(db, os_)
+
+
+# ---------- v6: orçamento aprovado pelo cliente por link ----------
+def budget_url(os_: ServiceOrder) -> str:
+    return f"{SITE_URL}/orcamento/{os_.approval_token}"
+
+
+class BudgetLinkIn(BaseModel):
+    send_whatsapp: bool = True
+
+
+@app.post("/api/admin/os/{oid}/budget-link")
+def admin_os_budget_link(oid: int, body: BudgetLinkIn | None = None,
+                         admin: AdminUser = Depends(get_current_admin),
+                         db: Session = Depends(get_db)):
+    """Gera (ou reaproveita) o link do orçamento e coloca a OS em
+    'aguardando_aprovacao'. Opcionalmente manda o link no WhatsApp."""
+    body = body or BudgetLinkIn()
+    os_ = db.query(ServiceOrder).filter(ServiceOrder.id == oid).first()
+    if not os_:
+        raise HTTPException(404, "OS não encontrada")
+    if os_.status in ("entregue", "cancelado"):
+        raise HTTPException(400, "Esta OS já foi encerrada")
+    refresh_os_total(db, os_)
+    if not (os_.price_final or 0) > 0:
+        raise HTTPException(400, "Adicione serviços, peças ou mão de obra antes de enviar o orçamento")
+    if not os_.approval_token:
+        os_.approval_token = secrets.token_urlsafe(24)
+    if os_.status != "aguardando_aprovacao":
+        record_history(db, os_, os_.status, "aguardando_aprovacao",
+                       "Orçamento enviado ao cliente", admin_label(admin))
+        os_.status = "aguardando_aprovacao"
+    db.commit()
+    url = budget_url(os_)
+    sent = None
+    if body.send_whatsapp:
+        total = f"{os_.price_final:.2f}".replace(".", ",")
+        n = notify(db, os_, "orcamento",
+                   f"Olá {os_.customer.name.split()[0]}! O orçamento da OS {os_.protocol} "
+                   f"({os_.model or os_.device_type}) ficou em R$ {total}.\n"
+                   f"Veja os detalhes e aprove ou recuse aqui: {url}")
+        sent = n.status
+    db.refresh(os_)
+    out = os_admin_out(db, os_)
+    out["budget_url"] = url
+    out["whatsapp_status"] = sent
+    return out
+
+
+def _os_by_token(db: Session, token: str) -> ServiceOrder:
+    token = (token or "").strip()
+    os_ = None
+    if len(token) >= 16:
+        os_ = db.query(ServiceOrder).filter(ServiceOrder.approval_token == token).first()
+    if not os_:
+        raise HTTPException(404, "Link de orçamento inválido ou expirado")
+    return os_
+
+
+def budget_public(db: Session, os_: ServiceOrder) -> dict:
+    """Dados do orçamento para o cliente. Nunca expõe telefone, CPF,
+    endereço nem observações internas."""
+    st = get_store_settings(db)
+    return {
+        "protocol": os_.protocol, "device_type": os_.device_type, "brand": os_.brand,
+        "model": os_.model, "problem": os_.problem, "diagnosis": os_.diagnosis or "",
+        "status": os_.status, "status_label": OS_LABELS.get(os_.status, os_.status),
+        "customer_name": os_.customer.name.split()[0] if os_.customer else "",
+        "services": [{"name": s["name"], "price": s["price"]} for s in os_service_items_out(db, os_)],
+        "parts": [{"name": p["name"], "qty": p["qty"], "total": p["total"]} for p in os_part_items_out(db, os_)],
+        "labor_price": os_.labor_price or 0, "discount": os_.discount or 0,
+        "total": os_.price_final if os_.price_final is not None else compute_os_total(db, os_),
+        "warranty_days": os_.warranty_days if os_.warranty_days is not None else 90,
+        "photos": os_.photos or [],
+        "can_decide": os_.status == "aguardando_aprovacao",
+        "store": {"name": st.name, "whatsapp_number": st.whatsapp_number},
+    }
+
+
+@app.get("/api/budget/{token}")
+def public_budget(token: str, db: Session = Depends(get_db)):
+    return budget_public(db, _os_by_token(db, token))
+
+
+class BudgetDecisionIn(BaseModel):
+    approve: bool
+    note: str = Field(default="", max_length=500)
+
+
+@app.post("/api/budget/{token}/decision")
+def public_budget_decision(token: str, body: BudgetDecisionIn, db: Session = Depends(get_db)):
+    os_ = _os_by_token(db, token)
+    if os_.status != "aguardando_aprovacao":
+        raise HTTPException(409, "Este orçamento já foi respondido")
+    to = "aprovado" if body.approve else "cancelado"
+    label = "Orçamento aprovado pelo cliente" if body.approve else "Orçamento recusado pelo cliente"
+    note = label + (f": {body.note.strip()}" if body.note.strip() else "")
+    record_history(db, os_, os_.status, to, note, "cliente (link)")
+    os_.status = to
+    db.commit()
+    db.refresh(os_)
+    return budget_public(db, os_)
 
 
 # ---------- admin: serviços fixos (tabela de preços) ----------

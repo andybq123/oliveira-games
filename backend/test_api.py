@@ -896,3 +896,71 @@ def test_reset_renomeia_admin_antigo():
     db.close()
     r = client.post("/api/admin/login", json={"username": "admin", "password": "nova-senha-456"})
     assert r.status_code == 200, r.text
+
+
+# ---------- v6: fotos e orçamento por link ----------
+def _os_com_valor(h, labor=150.0):
+    r = client.post("/api/admin/os", headers=h, json={
+        "customer_name": "Carla Souza", "customer_phone": "(47) 98888-0001",
+        "device_type": "celular", "brand": "Motorola", "model": "G84",
+        "problem": "Não carrega"})
+    oid = r.json()["os_id"]
+    if labor:
+        client.patch(f"/api/admin/os/{oid}", headers=h, json={"status": "em_analise", "labor_price": labor})
+    return oid
+
+
+def test_orcamento_sem_valor_nao_gera_link():
+    h = _login()
+    oid = _os_com_valor(h, labor=0)
+    r = client.post(f"/api/admin/os/{oid}/budget-link", headers=h, json={"send_whatsapp": False})
+    assert r.status_code == 400
+
+
+def test_cliente_aprova_orcamento_pelo_link():
+    h = _login()
+    oid = _os_com_valor(h)
+    r = client.post(f"/api/admin/os/{oid}/budget-link", headers=h, json={"send_whatsapp": False})
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "aguardando_aprovacao"
+    token = r.json()["budget_url"].rsplit("/", 1)[1]
+    pub = client.get(f"/api/budget/{token}")
+    assert pub.status_code == 200
+    assert pub.json()["total"] == 150.0 and pub.json()["can_decide"] is True
+    assert "98888" not in pub.text  # telefone não vaza no link
+    r = client.post(f"/api/budget/{token}/decision", json={"approve": True})
+    assert r.json()["status"] == "aprovado"
+    assert client.get(f"/api/admin/os/{oid}", headers=h).json()["status"] == "aprovado"
+    # não dá para responder duas vezes
+    assert client.post(f"/api/budget/{token}/decision", json={"approve": False}).status_code == 409
+
+
+def test_cliente_recusa_orcamento_cancela_os():
+    h = _login()
+    oid = _os_com_valor(h)
+    token = client.post(f"/api/admin/os/{oid}/budget-link", headers=h,
+                        json={"send_whatsapp": False}).json()["budget_url"].rsplit("/", 1)[1]
+    r = client.post(f"/api/budget/{token}/decision", json={"approve": False, "note": "caro"})
+    assert r.json()["status"] == "cancelado"
+
+
+def test_link_de_orcamento_invalido():
+    assert client.get("/api/budget/nao-existe-esse-link-123").status_code == 404
+    assert client.get("/api/budget/").status_code in (404, 405)
+
+
+def test_fotos_da_os_adicionar_e_remover():
+    h = _login()
+    oid = _os_com_valor(h, labor=0)
+    files = [("photos", ("a.jpg", b"\xff\xd8fake", "image/jpeg")),
+             ("photos", ("b.png", b"\x89PNGfake", "image/png"))]
+    r = client.post(f"/api/admin/os/{oid}/photos", headers=h, files=files)
+    assert r.status_code == 200, r.text
+    photos = r.json()["photos"]
+    assert len(photos) == 2
+    r = client.delete(f"/api/admin/os/{oid}/photos", headers=h, params={"path": photos[0]})
+    assert r.json()["photos"] == photos[1:]
+    bad = client.post(f"/api/admin/os/{oid}/photos", headers=h,
+                      files=[("photos", ("x.exe", b"MZ", "application/octet-stream"))])
+    assert bad.status_code == 400
+    assert client.post(f"/api/admin/os/{oid}/photos", files=files).status_code == 401

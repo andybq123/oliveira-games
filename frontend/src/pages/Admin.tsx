@@ -27,7 +27,7 @@ interface OSRow {
   services: { id: number; service_id: number | null; name: string; price: number }[];
   parts: { id: number; product_id: number; name: string; qty: number; unit_price: number; total: number }[];
   customer: { id: number; name: string; phone: string; email?: string; cpf?: string; address?: string };
-  photos: string[]; created_by: string; serial_imei: string;
+  photos: string[]; created_by: string; serial_imei: string; budget_url?: string;
   history: { from_status: string; to_status: string; status_label: string; note: string; created_at: string | null }[];
 }
 interface SaleRow {
@@ -799,7 +799,48 @@ export default function Admin() {
               <ul className="timeline">
                 {osDetail.history.map((h, i) => <li key={i} className="done">{h.status_label}{h.note ? ` — ${h.note}` : ''} <small>({h.created_at?.slice(0, 16).replace('T', ' ')})</small></li>)}
               </ul>
-              {osDetail.photos.length > 0 && <p>Fotos: {osDetail.photos.map((ph, i) => <a key={i} href={ph} target="_blank" rel="noreferrer">foto {i + 1} </a>)}</p>}
+              <h3>Fotos do aparelho</h3>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                {osDetail.photos.map(ph => (
+                  <div key={ph} style={{ position: 'relative' }}>
+                    <a href={ph} target="_blank" rel="noreferrer"><img src={ph} alt="Foto do aparelho" style={{ width: 88, height: 88, objectFit: 'cover', borderRadius: 8, border: '1px solid var(--border)' }} /></a>
+                    <button className="btn danger sm" aria-label="Remover foto" style={{ position: 'absolute', top: 2, right: 2, padding: '2px 7px' }} onClick={async () => {
+                      if (!confirm('Remover esta foto?')) return
+                      const r = await api(`/api/admin/os/${osDetail.id}/photos?path=${encodeURIComponent(ph)}`, 'DELETE')
+                      if (r.ok) { const d = await r.json(); setOsDetail({ ...osDetail, photos: d.photos }) }
+                    }}>×</button>
+                  </div>
+                ))}
+                <label className="btn ghost sm" style={{ cursor: 'pointer' }}>📷 Adicionar fotos
+                  <input type="file" accept="image/jpeg,image/png,image/webp" capture="environment" multiple style={{ display: 'none' }} onChange={async e => {
+                    const files = Array.from(e.target.files || []); e.target.value = ''
+                    if (!files.length) return
+                    const fd = new FormData(); files.forEach(f => fd.append('photos', f))
+                    const h = authHeaders() as Record<string, string>; delete h['Content-Type']
+                    const r = await fetch(`/api/admin/os/${osDetail.id}/photos`, { method: 'POST', headers: h, body: fd })
+                    const d = await r.json().catch(() => ({}))
+                    if (!r.ok) { setError(d.detail || 'Falha ao enviar as fotos.'); return }
+                    setOsDetail({ ...osDetail, photos: d.photos }); setOk('Fotos adicionadas.')
+                  }} />
+                </label>
+              </div>
+              <h3>Orçamento para o cliente</h3>
+              <p style={{ color: 'var(--muted)', marginTop: 0 }}>Envia um link para o cliente ver os valores e aprovar ou recusar. A OS passa para "Aguardando aprovação".</p>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <button className="btn yellow sm" onClick={async () => {
+                  setError('')
+                  const r = await api(`/api/admin/os/${osDetail.id}/budget-link`, 'POST', { send_whatsapp: true })
+                  const d = await r.json().catch(() => ({}))
+                  if (!r.ok) { setError(d.detail || 'Falha ao gerar o orçamento.'); return }
+                  setOsDetail(d)
+                  setOk(d.whatsapp_status === 'sent' ? 'Orçamento enviado no WhatsApp do cliente.' : 'Link gerado. O WhatsApp automático não está ativo: copie o link e envie ao cliente.')
+                  load()
+                }}>📨 Enviar orçamento por link</button>
+                {osDetail.budget_url && <>
+                  <button className="btn ghost sm" onClick={() => { navigator.clipboard?.writeText(osDetail.budget_url!); setOk('Link copiado.') }}>Copiar link</button>
+                  <a className="btn ghost sm" target="_blank" rel="noreferrer" href={`https://wa.me/${osDetail.customer.phone.replace(/\D/g, '')}?text=${encodeURIComponent(`Olá! Veja e aprove o orçamento da OS ${osDetail.protocol}: ${osDetail.budget_url}`)}`}>Abrir no WhatsApp</a>
+                </>}
+              </div>
               <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
                 <button className="btn" onClick={saveOsDetail}>Salvar</button>
                 <button className="btn yellow" onClick={async () => { const r = await api(`/api/admin/os/${osDetail.id}/ready`, 'POST'); if (r.ok) { setOk('OS marcada como pronta e cliente avisado.'); setOsDetail(null); load() } }}>Marcar pronta</button>
